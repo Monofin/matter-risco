@@ -1,0 +1,5 @@
+# Native HomeKit IP transport
+
+The IP pairing, session, record protection, storage and Bonjour code are adapted from the MIT-licensed homecore-hap 0.1.0-alpha.0. The local application supplies its accessory database, observation updates and authorised control handler. Upstream copyright and permission terms accompany this crate. [Upstream source at the packaged revision](https://github.com/ruvnet/RuView/tree/53e1aaab691c08c225ef1753135470f757019dca/v2/crates/homecore-hap) · [MIT notice](LICENSE)
+
+The workspace includes RustCrypto srp 0.7.0-rc.3. The local change selects the HomeKit proof transcript, including integer encoding, and uses slice comparisons for constant-time proof checks with the resolved dependency set. The HAP transport enables the local hap-transcript feature. Keep this dependency under review before deploying an alarm controller. [Upstream package](https://crates.io/crates/srp/0.7.0-rc.3) · [MIT notice](../../vendor/srp/LICENSE-MIT) · [Apache-2.0 notice](../../vendor/srp/LICENSE-APACHE)

@@ -1,0 +1,8 @@
+target/
+/state/
+__pycache__/
+.DS_Store
+private-out/
+hap-pairings.json
+panel-code
+.env

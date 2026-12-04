@@ -1,0 +1,4 @@
+# Name,Type,SubType,Offset,Size
+factory,app,factory,0x10000,0xc00000
+nvs,data,nvs,0xfd0000,0x10000
+risco_profile,data,0x40,0xfe0000,0x4000

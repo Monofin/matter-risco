@@ -1,0 +1,102 @@
+[package]
+name = "hap-ip"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+default = ["hap-server"]
+hap-server = ["dep:httparse", "dep:mdns-sd"]
+
+[dependencies.async-trait]
+version = "0.1"
+
+[dependencies.chacha20poly1305]
+version = "0.10"
+
+[dependencies.ed25519-dalek]
+version = "3"
+
+[dependencies.getrandom]
+version = "0.2"
+
+[dependencies.hkdf]
+version = "0.12"
+
+[dependencies.httparse]
+version = "1"
+optional = true
+
+[target.'cfg(not(target_os = "espidf"))'.dependencies.mdns-sd]
+version = "0.11"
+optional = true
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.sha2_11]
+version = "0.11"
+package = "sha2"
+
+[dependencies.srp]
+features = ["hap-transcript"]
+version = "=0.7.0-rc.3"
+
+[target.'cfg(not(target_os = "espidf"))'.dependencies.tempfile]
+version = "3"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+]
+
+[dependencies.tracing]
+version = "0.1"
+
+[dependencies.uuid]
+version = "1"
+features = [
+    "v4",
+    "serde",
+]
+
+[dependencies.x25519-dalek]
+version = "3"
+features = ["static_secrets"]
+
+[dependencies.zeroize]
+version = "1"
+features = ["derive"]
+
+[dev-dependencies.tokio]
+version = "1"
+features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "test-util",
+]

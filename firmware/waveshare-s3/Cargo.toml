@@ -1,0 +1,41 @@
+[workspace]
+[package]
+name = "risco-appliance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+matter-risco = { path = "../..", default-features=false, features=["matter"] }
+async-trait = "0.1"
+# Keep the patched 1.51 line. The 1.54.1 current-thread runtime trapped on Xtensa.
+tokio = { version="~1.51.6",features=["rt","net","sync","time","macros"] }
+serde = { version="1",features=["derive"] }
+serde_json = "1"
+crc32fast = "1"
+zeroize = "1"
+esp-idf-svc = {version="0.54.2",features=["critical-section"]}
+anyhow = "1"
+risco-local = { path = "../../crates/risco-local" }
+hap-ip = { path = "../../crates/hap-ip" }
+
+matter-contacts = { path = "../../crates/matter-contacts" }
+rs-matter-espidf = { git="https://github.com/sysgrok/rs-matter-espidf",rev="0955b088c9a65f8eb6b20a2f6be60e4be879f2bc",default-features=false,features=["rustcrypto","async-io-mini"] }
+
+[build-dependencies]
+embuild = {version = "0.33",features=["espidf"]}
+
+[patch.crates-io]
+rs-matter = {git="https://github.com/project-chip/rs-matter",rev="caeeff5835ed31af12b36da3146ac55c751535c8"}
+srp = {path="../../vendor/srp"}
+
+[profile.release]
+opt-level = "s"
+
+[profile.release.package.tokio]
+# Size optimisation faults in CurrentThread::new on this Xtensa toolchain.
+opt-level = 1
+
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = {name="espressif/mdns",version="1.11.1"}

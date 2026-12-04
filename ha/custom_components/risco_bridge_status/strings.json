@@ -1,0 +1,1 @@
+{"config":{"step":{"user":{"title":"Risco Bridge Status","description":"Select a paired HomeKit Device bridge for read-only panel and zone diagnostics.","data":{"source":"Bridge"}}},"abort":{"no_bridge":"Pair a compatible Risco bridge through HomeKit Device first.","already_configured":"This bridge is already configured."}}}
