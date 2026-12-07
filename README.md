@@ -22,7 +22,7 @@ The bridge asks the panel which zones are installed, so you don't have to type t
 
 ## Two ways to run it
 
-**1. A tiny wired appliance (recommended).** This is a [Waveshare ESP32-S3-ETH](https://docs.waveshare.com/ESP32-S3-ETH), a board about the size of a matchbox with an Ethernet port, powered over USB. You flash it once, configure it over USB, plug it into the network near the panel and forget about it. It boots in seconds and restarts itself if anything goes wrong.
+**1. A tiny wired appliance (recommended).** This is a [Waveshare ESP32-S3-ETH](https://docs.waveshare.com/ESP32-S3-ETH), a board about the size of a matchbox with an Ethernet port, powered over USB. You flash it once, configure it over USB, plug it into the network near the panel and forget about it. It boots in seconds and restarts itself if anything goes wrong. An optional second Ethernet module lets the panel plug straight into the bridge, off your home network.
 
 **2. A Linux service.** The same code runs as a normal service on any Linux machine, such as a Raspberry Pi, a NanoPi or a home server. A small two-port box can sit inside the alarm enclosure, with one port to the panel and one to your network, which keeps the panel off your home LAN altogether. See [Deployment on a two-port host](docs/REFERENCE.md#deployment-on-a-two-port-host).
 

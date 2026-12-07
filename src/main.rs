@@ -42,6 +42,26 @@ struct Config {
     /// A second HomeKit endpoint for direct Apple Home pairing (discovery mode only).
     #[serde(default)]
     apple_home: Option<AppleEndpoint>,
+    /// Carry the panel's Risco Cloud connection on a two-port host, instead of NAT.
+    #[serde(default)]
+    cloud_relay: Option<CloudRelayConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudRelayConfig {
+    /// This host's address on the panel link, and the port the panel's cloud setting uses.
+    listen: SocketAddr,
+    #[serde(default = "risco_cloud_host")]
+    upstream_host: String,
+    #[serde(default = "risco_cloud_port")]
+    upstream_port: u16,
+}
+fn risco_cloud_host() -> String {
+    "riscocloud.com".into()
+}
+fn risco_cloud_port() -> u16 {
+    33000
 }
 
 #[derive(Deserialize)]
@@ -112,6 +132,16 @@ async fn main() -> Result<()> {
         println!();
         return Ok(());
     }
+    if let Some(relay) = &cfg.cloud_relay {
+        // Only the configured panel is served; the relay runs for the life of the service.
+        let at = relay.listen;
+        let relay = matter_risco::relay::CloudRelay {
+            upstream_host: relay.upstream_host.clone(),
+            upstream_port: relay.upstream_port,
+            ..matter_risco::relay::CloudRelay::risco_cloud(cfg.panel_address.ip())
+        };
+        tokio::spawn(async move { relay.run(at).await });
+    }
     if cfg.discover && mode == "serve" {
         let hk = cfg
             .homekit
@@ -156,6 +186,7 @@ async fn main() -> Result<()> {
             instance: cfg.instance_id,
             homekit_code: String::new(),
             configuration_number: hk.configuration_number,
+            panel_port: None,
         };
         return discover::run(
             &dir,
