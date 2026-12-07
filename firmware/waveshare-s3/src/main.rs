@@ -192,6 +192,7 @@ async fn run_panel(
 fn run() -> Result<()> {
     sys::link_patches();
     let cfg = profile::load()?;
+    CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
     let _eventfs = MountedEventfs::mount(5)?;
     let sysloop = EspSystemEventLoop::take()?;
     let p = Peripherals::take()?;
@@ -262,6 +263,8 @@ fn run() -> Result<()> {
         configuration_number: cfg.configuration_number,
         allow_partition_control: cfg.allow_control,
         bypass_switches: Default::default(),
+        // Two endpoints, the panel, Matter and mDNS share CONFIG_LWIP_MAX_SOCKETS.
+        max_connections: 8,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -341,43 +344,54 @@ fn run() -> Result<()> {
                     if rx.borrow().is_empty() {
                         return std::future::pending().await;
                     }
-                    use rs_matter_espidf::{
-                        matter::{
-                            dm::clusters::gen_diag::InterfaceTypeEnum,
-                            stack::eth::PreexistingEthernet,
-                        },
-                        netif::{EspMatterNetStack, EspMatterNetif},
-                        persist::EspKvBlobStore,
-                    };
-                    let kv =
-                        EspKvBlobStore::new(nvs.clone(), &format!("m{}", &cfg.instance[..14]))?;
-                    let driver = PreexistingEthernet::new(
-                        EspMatterNetStack::new(),
-                        EspMatterNetif::new(
-                            net.eth().netif(),
-                            InterfaceTypeEnum::Ethernet,
-                            sysloop.clone(),
-                        ),
-                        &(),
-                        matter::Discovery,
-                    );
-                    let c = matter_contacts::Commissioning {
-                        instance: &cfg.instance,
-                        passcode: setup.passcode,
-                        discriminator: setup.discriminator,
-                        port: 5540,
-                    };
-                    matter_contacts::serve_on(c, rx, kv, driver).await
+                    // Panel service continues meanwhile; restart Matter after any failure.
+                    loop {
+                        let result: Result<()> = async {
+                            use rs_matter_espidf::{
+                                matter::{
+                                    dm::clusters::gen_diag::InterfaceTypeEnum,
+                                    stack::eth::PreexistingEthernet,
+                                },
+                                netif::{EspMatterNetStack, EspMatterNetif},
+                                persist::EspKvBlobStore,
+                            };
+                            let kv =
+                                EspKvBlobStore::new(nvs.clone(), &format!("m{}", &cfg.instance[..14]))?;
+                            let driver = PreexistingEthernet::new(
+                                EspMatterNetStack::new(),
+                                EspMatterNetif::new(
+                                    net.eth().netif(),
+                                    InterfaceTypeEnum::Ethernet,
+                                    sysloop.clone(),
+                                ),
+                                &(),
+                                matter::Discovery,
+                            );
+                            let c = matter_contacts::Commissioning {
+                                instance: &cfg.instance,
+                                passcode: setup.passcode,
+                                discriminator: setup.discriminator,
+                                port: 5540,
+                            };
+                            matter_contacts::serve_on(c, rx.clone(), kv, driver).await
+                        }
+                        .await;
+                        println!("Matter sensor service stopped: {:?}; restarting in 30 s", result.err());
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                 };
                 tokio::pin!(panel);
-                let mut matter = Box::pin(matter);
+                let matter = Box::pin(matter);
                 tokio::select! {
                     result=&mut panel=>result?,
-                    result=&mut matter=>{if result.is_err(){println!("Matter sensor service stopped");}panel.await?}
+                    _=matter=>unreachable!("the Matter service restarts itself"),
                 }
             };
             for hap in endpoints {
-                hap.server.shutdown().await?;
+                // A slow drain or mDNS retraction must not stop the appliance.
+                if let Err(err) = hap.server.shutdown().await {
+                    println!("HomeKit endpoint shutdown: {err}");
+                }
             }
         }
     };
@@ -390,10 +404,17 @@ fn run() -> Result<()> {
         }}
     })
 }
+static CONFIGURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn main() {
     if let Err(err) = run() {
         println!("Risco startup stopped: {err}");
+        if CONFIGURED.load(std::sync::atomic::Ordering::Relaxed) {
+            // Under the desk nobody sees a hung bridge. Restart and reconnect instead.
+            std::thread::sleep(Duration::from_secs(10));
+            unsafe { sys::esp_restart() };
+        }
     }
+    // Unconfigured: stay up for USB provisioning.
     loop {
         std::thread::sleep(Duration::from_secs(30))
     }

@@ -50,9 +50,16 @@ pub struct HomeKitConfig {
     pub bypass_switches: BTreeSet<u16>,
     #[serde(default = "one")]
     pub configuration_number: u16,
+    /// Concurrent TCP connections, including unauthenticated ones. Size it below the
+    /// platform socket limit so LAN clients cannot starve the panel or Matter sockets.
+    #[serde(default = "default_connections")]
+    pub max_connections: usize,
 }
 fn one() -> u16 {
     1
+}
+fn default_connections() -> usize {
+    16
 }
 const BYPASS_ON: u64 = 21;
 const CURRENT: Key = (2, 10);
@@ -357,6 +364,7 @@ pub async fn start_with_store(
     let server = start_server(
         HapServerConfig {
             bind_addr: config.bind,
+            max_connections: config.max_connections,
             ..Default::default()
         },
         db.clone(),

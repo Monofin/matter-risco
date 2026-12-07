@@ -115,3 +115,37 @@ impl Codec {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn frame(text: &str) -> Vec<u8> {
+        let mut data = format!("{text}\x17").into_bytes();
+        data.extend_from_slice(format!("{:04X}", crc(&data)).as_bytes());
+        let mut out = vec![2];
+        out.extend(data);
+        out.push(3);
+        out
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn refusal_without_a_transaction_number_is_a_rejection_not_a_broken_stream() {
+        let mut codec = Codec::default();
+        let bytes = [frame("N19"), frame("N16"), frame("05ACK")].concat();
+        let mut input = &bytes[..];
+        let refused = codec.read(&mut input).await.err().expect("refusal");
+        assert!(is_rejection(&refused) && refused.kind() == ErrorKind::ConnectionRefused);
+        let busy = codec.read(&mut input).await.err().expect("busy");
+        assert!(is_rejection(&busy) && busy.kind() == ErrorKind::WouldBlock);
+        // The stream stays usable after a refusal.
+        let ack = codec.read(&mut input).await.unwrap().expect("clear frame");
+        assert_eq!((ack.id, codec.accept(ack).unwrap()), (5, "ACK".to_owned()));
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn numbered_refusal_is_rejected_on_accept() {
+        let mut codec = Codec::default();
+        let bytes = frame("07N05");
+        let reply = codec.read(&mut &bytes[..]).await.unwrap().unwrap();
+        assert_eq!(reply.id, 7);
+        assert!(is_rejection(&codec.accept(reply).unwrap_err()));
+    }
+}

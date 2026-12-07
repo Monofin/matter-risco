@@ -10,3 +10,6 @@ session-trace = []
 [dependencies]
 tokio = { version = "1", features = ["net", "io-util", "time","sync","macros"] }
 serde = {version="1",features=["derive"]}
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "io-util"] }

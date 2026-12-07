@@ -1,6 +1,7 @@
 //! A source-independent Matter contact bridge for the bench.
 //! The caller owns the state directory exclusively for the entire session.
 #![recursion_limit = "256"]
+mod stable_waker;
 use anyhow::{Result, ensure};
 
 use basic::ClusterHandler as _;
@@ -65,6 +66,8 @@ pub enum Detector {
 pub type Readings = BTreeMap<u16, (Detector, Option<bool>)>;
 struct View {
     values: RefCell<Readings>,
+    // Mandatory attributes stay readable while Reachable is false.
+    last_known: RefCell<BTreeMap<u16, bool>>,
     identity: BTreeMap<u16, String>,
     basic_version: Dataver,
     contact_version: Dataver,
@@ -75,6 +78,14 @@ impl View {
             .borrow()
             .get(&endpoint.checked_sub(1)?)
             .and_then(|entry| entry.1)
+    }
+    fn last_known(&self, endpoint: u16) -> bool {
+        let Some(id) = endpoint.checked_sub(1) else {
+            return false;
+        };
+        self.value(endpoint)
+            .or_else(|| self.last_known.borrow().get(&id).copied())
+            .unwrap_or(false)
     }
 }
 struct Basic(Rc<View>);
@@ -128,9 +139,7 @@ impl contact::ClusterHandler for Contact {
         self.view.contact_version.changed();
     }
     fn state_value(&self, c: impl ReadContext) -> Result<bool, Error> {
-        self.view
-            .value(c.attr().endpoint_id)
-            .ok_or(ErrorCode::InvalidState.into())
+        Ok(self.view.last_known(c.attr().endpoint_id))
     }
     async fn run(&self, ctx: impl HandlerContext) -> Result<(), Error> {
         let mut rx = self.input.clone();
@@ -153,6 +162,12 @@ impl contact::ClusterHandler for Contact {
                         );
                     }
                     old.1 = next;
+                    if let Some(value) = next {
+                        self.view.last_known.borrow_mut().insert(id, value);
+                    } else {
+                        // Reachable changed; the last reading stays as the attribute value.
+                        continue;
+                    }
                     self.view.contact_version.changed();
                     if old.0 == Detector::Pir {
                         ctx.notify_attr_changed(
@@ -184,11 +199,7 @@ impl occupancy::ClusterHandler for Occupancy {
     }
     fn occupancy(&self, ctx: impl ReadContext) -> Result<occupancy::OccupancyBitmap, Error> {
         Ok(
-            if self
-                .0
-                .value(ctx.attr().endpoint_id)
-                .ok_or(ErrorCode::InvalidState)?
-            {
+            if self.0.last_known(ctx.attr().endpoint_id) {
                 occupancy::OccupancyBitmap::OCCUPIED
             } else {
                 occupancy::OccupancyBitmap::empty()
@@ -308,6 +319,16 @@ pub async fn serve_sensors(
 pub async fn serve_on(
     c: Commissioning<'_>,
     input: watch::Receiver<Readings>,
+    kv: impl KvBlobStore,
+    network: impl EthernetDriver,
+) -> Result<()> {
+    // Without a stable waker, rs-matter's timer queue spins on Tokio's current-thread runtime.
+    stable_waker::StableWaker::new(serve_matter(c, input, kv, network)).await
+}
+
+async fn serve_matter(
+    c: Commissioning<'_>,
+    input: watch::Receiver<Readings>,
     mut kv: impl KvBlobStore,
     network: impl EthernetDriver,
 ) -> Result<()> {
@@ -415,6 +436,12 @@ pub async fn serve_on(
             .map(endpoint)
             .map(|ep| (ep, format!("{}-{ep:04x}", c.instance)))
             .collect(),
+        last_known: RefCell::new(
+            initial
+                .iter()
+                .filter_map(|(&id, (_, value))| value.map(|v| (id, v)))
+                .collect(),
+        ),
         values: RefCell::new(initial),
         basic_version: Dataver::new_rand(&mut rng),
         contact_version: Dataver::new_rand(&mut rng),
