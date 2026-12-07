@@ -4,6 +4,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 fn invalid(description: &'static str) -> io::Error { io::Error::new(ErrorKind::InvalidData, description) }
 
+// Negative replies can arrive without a transaction number. There is at most one
+// command outstanding. Classify the refusal separately from a damaged stream.
+#[derive(Debug)]
+pub(crate) struct Rejected;
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("panel declined command")
+    }
+}
+impl std::error::Error for Rejected {}
+fn rejection(reply: &str) -> io::Error {
+    let kind = if reply == "N16" { ErrorKind::WouldBlock } else { ErrorKind::ConnectionRefused };
+    io::Error::new(kind, Rejected)
+}
+pub(crate) fn is_rejection(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<Rejected>())
+}
+
 fn crc(bytes: &[u8]) -> u16 {
     let mut value = u16::MAX;
     for &byte in bytes {
@@ -13,6 +31,12 @@ fn crc(bytes: &[u8]) -> u16 {
         }
     }
     value
+}
+
+pub(crate) struct Frame {
+    pub id: u8,
+    value: String,
+    encoded: bool,
 }
 
 #[derive(Default)]
@@ -45,7 +69,14 @@ impl Codec {
         frame.push(3);
         w.write_all(&frame).await
     }
-    pub async fn read<R:AsyncRead+Unpin>(&mut self,r:&mut R)->io::Result<(u8,String)> {
+    pub fn accept(&mut self, frame: Frame) -> io::Result<String> {
+        self.encoded = frame.encoded;
+        if !frame.value.contains('=') && frame.value.starts_with(['N', 'B']) {
+            return Err(rejection(&frame.value));
+        }
+        Ok(frame.value)
+    }
+    pub async fn read<R:AsyncRead+Unpin>(&mut self,r:&mut R)->io::Result<Option<Frame>> {
         loop {
             let b=r.read_u8().await?;
             if !self.started {
@@ -64,15 +95,23 @@ impl Codec {
         self.started=false;
         let mut body=std::mem::take(&mut self.body);
         let encoded=body.first()==Some(&17);
+        // A panel can retain encryption from its previous TCP connection. Only a
+        // fresh clear RID can establish this connection's identity and codec.
+        if encoded && self.mask.is_none() {
+            return Ok(None);
+        }
         let payload=if encoded {let p=&mut body[1..];self.transform(p)?;p} else {&mut body[..]};
         if payload.len()<6{return Err(invalid("short frame"))}
         let (data,check)=payload.split_at(payload.len()-4);
         let received=std::str::from_utf8(check).ok().and_then(|s|u16::from_str_radix(s,16).ok());
         if received!=Some(crc(data))||data.last()!=Some(&23){return Err(invalid("invalid frame integrity"))}
         let text=std::str::from_utf8(&data[..data.len()-1]).map_err(|_|invalid("non-ASCII status"))?;
-        if text.starts_with(['N','B']) {return Err(io::Error::new(ErrorKind::PermissionDenied,"panel rejected request"))}
+        if text.starts_with(['N','B']) {return Err(rejection(text))}
         let prefix=text.get(..2).filter(|s|s.bytes().all(|b|b.is_ascii_digit())).ok_or_else(||invalid("invalid reply identifier"))?;
-        self.encoded=encoded;
-        Ok((prefix.parse().map_err(|_|invalid("invalid reply identifier"))?,text[2..].to_owned()))
+        Ok(Some(Frame {
+            id: prefix.parse().map_err(|_|invalid("invalid reply identifier"))?,
+            value: text[2..].to_owned(),
+            encoded,
+        }))
     }
 }

@@ -29,6 +29,10 @@ impl Store {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Partition,
+    PrepareReset,
+    ProfileStatus,
+    #[cfg(feature = "panel-trace")]
+    PanelTransport,
     ExposeBypass {
         generation: u64,
         id: u16,
@@ -115,6 +119,7 @@ pub async fn serve(
     store: &RefCell<Store>,
     profile: &Profile,
     topology: watch::Sender<u16>,
+    resets: mpsc::Sender<crate::ResetRequest>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::Builder::new()
@@ -122,10 +127,40 @@ pub async fn serve(
         .stack_size(16 * 1024)
         .spawn(move || console(tx))?;
     while let Some((op, reply)) = rx.recv().await {
+        if matches!(op, Operation::PrepareReset) {
+            let (tx, rx) = oneshot::channel();
+            let status = if resets.try_send(tx).is_ok() {
+                tokio::time::timeout(Duration::from_secs(25), rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            let ready = matches!(
+                status,
+                Some(crate::ResetStatus::LoggedOut | crate::ResetStatus::NoSession)
+            );
+            let _ = reply.send(json!({"ready":ready,"panel_session":status}));
+            continue;
+        }
         let mut store = store.borrow_mut();
         let edit = match op {
+            #[cfg(feature = "panel-trace")]
+            Operation::PanelTransport => {
+                let _ = reply.send(crate::transport_trace::counters());
+                continue;
+            }
+            Operation::ProfileStatus => {
+                let apple = profile.apple_home.as_ref().filter(|a| a.enabled);
+                let _ = reply.send(json!({"generation":profile.generation,"zones":profile.zones.len(),
+                    "active":profile.active,"control":profile.allow_control,"matter":profile.matter.is_some(),
+                    "apple_enabled":apple.is_some(),"apple_control":apple.is_some_and(|a| a.allow_control)}));
+                continue;
+            }
+            Operation::PrepareReset => unreachable!(),
             Operation::Partition => {
-                let _=reply.send(json!({"partition":profile.partition,"partial_set":store.catalogue.partial_set(profile.partition)}));
+                let _=reply.send(json!({"prepare_reset":true,"partition":profile.partition,"partial_set":store.catalogue.partial_set(profile.partition)}));
                 continue;
             }
             Operation::List { after } => {

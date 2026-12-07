@@ -106,6 +106,19 @@ pub struct TargetRequest {
     pub target: Target,
     pub reply: tokio::sync::oneshot::Sender<bool>,
 }
+/// Quiet intervals for consecutive failed panel sessions, bounded by local policy.
+#[derive(Default)]
+pub struct ReconnectDelay(u32);
+impl ReconnectDelay {
+    pub fn connected(&mut self) {
+        self.0 = 0;
+    }
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_secs((5_u64 << self.0).min(60));
+        self.0 = (self.0 + 1).min(4);
+        delay
+    }
+}
 pub struct Settings {
     pub address: SocketAddr,
     pub expected_serial: String,
@@ -119,6 +132,8 @@ pub struct Session {
     partition: Option<u16>,
     programming: bool,
     rescan: bool,
+    snapshot_complete: bool,
+    saw_status_push: bool,
 }
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "unexpected panel response")
@@ -153,16 +168,49 @@ impl Session {
         emit: &mut impl FnMut(Observation) -> io::Result<()>,
     ) -> io::Result<String> {
         self.id = self.id % 49 + 1;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
         timeout_at(deadline, self.codec.send(&mut self.write, self.id, cmd)).await??;
+        let mut logged_mismatch = false;
+        let mut logged_early_encryption = false;
         loop {
-            let (id, value) = timeout_at(deadline, self.codec.read(&mut self.read)).await??;
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let Some(frame) = timeout_at(deadline, self.codec.read(&mut self.read)).await?? else {
+                if cmd != "RID" {
+                    return Err(invalid());
+                }
+                // A leftover encrypted frame has no meaning before this session's RID.
+                // Discard its complete envelope; only a validated, correlated RID can proceed.
+                if !logged_early_encryption {
+                    println!("Panel waiting for RID; discarded pre-identity encrypted frame");
+                    logged_early_encryption = true;
+                }
+                continue;
+            };
+            let id = frame.id;
             if id == self.id {
-                return Ok(value);
+                #[cfg(feature = "session-trace")]
+                if matches!(cmd, "RID" | "LCL" | "PNLSERD" | "DCN") || cmd.starts_with("RMT=") {
+                    let verb = cmd.split('=').next().unwrap_or("");
+                    println!("Panel matched {verb} id={id} elapsed_ms={}", started.elapsed().as_millis());
+                }
+                return self.codec.accept(frame);
             }
             if id <= 49 {
-                return Err(invalid());
+                // An unrelated reply cannot complete this request or set the next frame's encoding.
+                if !logged_mismatch {
+                    let verb = cmd
+                        .split(|c: char| !c.is_ascii_uppercase())
+                        .next()
+                        .unwrap_or("");
+                    println!("Panel {verb} waiting for reply {}, ignoring {id}", self.id);
+                    logged_mismatch = true;
+                }
+                continue;
             }
+            let value = self.codec.accept(frame)?;
             timeout_at(deadline, self.push(id, &value, selected, emit)).await??;
         }
     }
@@ -195,7 +243,29 @@ impl Session {
                 }
             }
         }
-        self.codec.send(&mut self.write, id, "ACK").await
+        #[cfg(feature = "session-trace")]
+        let received = Instant::now();
+        self.codec.send(&mut self.write, id, "ACK").await?;
+        #[cfg(feature = "session-trace")]
+        if let Some((key, flags)) = msg.split_once('=') {
+            if (key == "SSTT" || ["ZSTT","PSTT"].iter().any(|p| key.strip_prefix(p).is_some_and(|n| n.parse::<u16>().is_ok())))
+                && flags.len() <= 48 && flags.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b' ')) {
+                println!("Panel event id={id} {key}={flags} ack_write_us={}", received.elapsed().as_micros());
+            }
+        }
+        if !self.saw_status_push
+            && msg.split_once('=').is_some_and(|(key, _)| {
+                key == "SSTT"
+                    || ["PSTT", "ZSTT"].iter().any(|prefix| {
+                        key.strip_prefix(prefix)
+                            .is_some_and(|suffix| suffix.parse::<u16>().is_ok())
+                    })
+            })
+        {
+            self.saw_status_push = true;
+            println!("Panel status notification acknowledged on existing connection");
+        }
+        Ok(())
     }
     async fn query(
         &mut self,
@@ -262,6 +332,8 @@ impl Session {
             partition: None,
             programming: false,
             rescan: false,
+            snapshot_complete: false,
+            saw_status_push: false,
         };
         let none = BTreeSet::new();
         let mut emit = |_| Ok(());
@@ -269,11 +341,24 @@ impl Session {
         session
             .codec
             .identify(u16::from_str_radix(&rid, 16).map_err(|_| invalid())?);
-        for cmd in ["LCL".to_owned(), format!("RMT={code}")] {
-            if session.request(&cmd, &none, &mut emit).await? != "ACK" {
+        if session.request("LCL", &none, &mut emit).await? != "ACK" {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "panel declined local session",
+            ));
+        }
+        match session
+            .request(&format!("RMT={code}"), &none, &mut emit)
+            .await
+        {
+            Ok(reply) if reply == "ACK" => (),
+            Err(e) if !wire::is_rejection(&e) || e.kind() == ErrorKind::WouldBlock => {
+                return Err(e);
+            }
+            _ => {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
-                    "panel declined session",
+                    "panel declined authentication",
                 ));
             }
         }
@@ -284,6 +369,23 @@ impl Session {
             ));
         }
         Ok(session)
+    }
+
+    pub fn snapshot_complete(&self) -> bool {
+        self.snapshot_complete
+    }
+
+    /// End an authenticated session at a transaction boundary. Never replay a command
+    /// after a broken transport. Dropping self also closes TCP if logout fails.
+    pub async fn disconnect(mut self) -> io::Result<()> {
+        let reply = self
+            .request("DCN", &BTreeSet::new(), &mut |_| Ok(()))
+            .await?;
+        if reply != "ACK" {
+            return Err(io::Error::other("panel declined logout"));
+        }
+        println!("Panel acknowledged logout");
+        Ok(())
     }
 
     async fn apply_target(
@@ -300,6 +402,8 @@ impl Session {
                     Mode::Away => "ARM",
                     Mode::Disarmed => "DISARM",
                 };
+                #[cfg(feature = "session-trace")]
+                println!("Panel partition command {verb} received from controller");
                 if self
                     .request(&format!("{verb}={partition}"), selected, emit)
                     .await?
@@ -312,6 +416,8 @@ impl Session {
                     .await?;
                 let actual = Partition::from_flags(&flags)?;
                 emit(Observation::Partition(actual))?;
+                #[cfg(feature = "session-trace")]
+                println!("Panel partition command {verb} acknowledged; readback={:?}", actual.mode);
                 Ok(actual.mode == Some(mode))
             }
             Target::Bypass { zone, enabled } => {
@@ -381,6 +487,7 @@ impl Session {
     ) -> io::Result<bool> {
         tokio::pin!(changed);
         let session = self;
+        session.snapshot_complete = false;
         session.partition = partition;
         if let Some(p) = partition {
             let flags = session.query("SSTT?", selected, &mut emit).await?;
@@ -389,14 +496,24 @@ impl Session {
             let flags = session
                 .query(&format!("PSTT{p}?"), selected, &mut emit)
                 .await?;
-            emit(Observation::Partition(Partition::from_flags(&flags)?))?;
+            let partition_status = Partition::from_flags(&flags)?;
+            #[cfg(feature = "session-trace")]
+            println!("Panel partition snapshot mode={:?}", partition_status.mode);
+            emit(Observation::Partition(partition_status))?;
         }
         for &n in selected {
+            tokio::select! {
+                biased;
+                _ = &mut changed => return Ok(true),
+                _ = std::future::ready(()) => (),
+            }
             let status = session
                 .query(&format!("ZSTT*{n}?"), selected, &mut emit)
                 .await?;
             emit(observe(n, &status)?)?;
         }
+        session.snapshot_complete = true;
+        println!("Panel snapshot complete");
         let mut heartbeat = Instant::now() + Duration::from_secs(5);
         loop {
             if refresh_after_programming && std::mem::take(&mut session.rescan) {
@@ -408,11 +525,21 @@ impl Session {
                     let Some(cmd)=cmd else{return Err(io::Error::new(ErrorKind::BrokenPipe,"command owner stopped"))};
                     if cmd.reply.is_closed(){continue}
                     let p=partition.expect("partition selected");
-                    let confirmed=session.apply_target(&cmd,p,selected,&mut emit).await?;
+                    let confirmed = match session.apply_target(&cmd,p,selected,&mut emit).await {
+                        Ok(confirmed) => confirmed,
+                        Err(e) if wire::is_rejection(&e) => false,
+                        Err(e) => return Err(e),
+                    };
                     let _=cmd.reply.send(confirmed);
                 }
                 frame=session.codec.read(&mut session.read)=>{
-                    let(id,value)=frame?;
+                    let frame = frame?.ok_or_else(invalid)?;
+                    let id = frame.id;
+                    if id <= 49 {
+                        // There is no outstanding request while the monitor is idle.
+                        continue;
+                    }
+                    let value = session.codec.accept(frame)?;
                     timeout(Duration::from_secs(10),session.push(id,&value,selected,&mut emit)).await??;
                 }
                 _=tokio::time::sleep_until(heartbeat)=>{
@@ -439,6 +566,15 @@ pub async fn run(
 #[cfg(test)]
 mod partition_tests {
     use super::*;
+    #[test]
+    fn reconnect_delay_caps_and_resets_after_healthy_traffic() {
+        let mut retry = ReconnectDelay::default();
+        for expected in [5, 10, 20, 40, 60, 60] {
+            assert_eq!(retry.next_delay().as_secs(), expected);
+        }
+        retry.connected();
+        assert_eq!(retry.next_delay().as_secs(), 5);
+    }
     #[test]
     fn group_arming_does_not_imply_a_whole_partition_mode() {
         for flags in ["EA1", "EH2", "E3", "E4a"] {

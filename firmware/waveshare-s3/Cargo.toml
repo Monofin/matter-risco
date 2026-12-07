@@ -6,6 +6,9 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+panel-trace = ["risco-local/session-trace", "hap-ip/session-trace"]
+
 [dependencies]
 matter-risco = { path = "../..", default-features=false, features=["matter"] }
 async-trait = "0.1"
@@ -27,6 +30,7 @@ rs-matter-espidf = { git="https://github.com/sysgrok/rs-matter-espidf",rev="0955
 embuild = {version = "0.33",features=["espidf"]}
 
 [patch.crates-io]
+tokio = { path = "target/vendor/tokio-1.51.6" }
 rs-matter = {git="https://github.com/project-chip/rs-matter",rev="caeeff5835ed31af12b36da3146ac55c751535c8"}
 srp = {path="../../vendor/srp"}
 
@@ -34,7 +38,6 @@ srp = {path="../../vendor/srp"}
 opt-level = "s"
 
 [profile.release.package.tokio]
-# Size optimisation faults in CurrentThread::new on this Xtensa toolchain.
 opt-level = 1
 
 [[package.metadata.esp-idf-sys.extra_components]]

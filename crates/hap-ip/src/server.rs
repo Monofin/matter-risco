@@ -286,7 +286,11 @@ async fn serve_connection(
                 let request = match request {
                     Ok(Ok(Some(request))) => request,
                     Ok(Ok(None)) => break,
-                    Ok(Err(RequestReadError::Authentication)) => break,
+                    Ok(Err(RequestReadError::Authentication)) => {
+                        #[cfg(feature = "session-trace")]
+                        println!("HomeKit port={} record authentication failed", config.bind_addr.port());
+                        break;
+                    }
                     Ok(Err(error)) => {
                         let response = error_response(&error);
                         write_response(&mut stream, record_layer.as_mut(), response).await?;
@@ -311,14 +315,23 @@ async fn serve_connection(
                     &discovery,
                     &mut subscriptions,
                 ).await;
+                #[cfg(feature = "session-trace")]
+                if record_layer.is_some() {
+                    println!("HomeKit port={} HTTP response {}", config.bind_addr.port(), dispatched.response.status);
+                }
                 write_response(
                     &mut stream,
                     record_layer.as_mut(),
                     dispatched.response,
                 ).await?;
+                if let Some(preparation) = dispatched.preparation {
+                    session.prepare_write(preparation.pid, Duration::from_millis(preparation.ttl));
+                }
                 if record_layer.is_none() {
                     if let Some(keys) = session.take_session_keys() {
                         record_layer = Some(RecordLayer::accessory(keys));
+                        #[cfg(feature = "session-trace")]
+                        println!("HomeKit port={} verified session", config.bind_addr.port());
                     }
                 }
                 if close || dispatched.close_after_response {
@@ -327,7 +340,7 @@ async fn serve_connection(
             }
             event = events.recv(), if session.state().is_authenticated() && !subscriptions.is_empty() => {
                 match event {
-                    Ok(event) => {
+                    Some(event) => {
                         if let Some(id)=session.controller_id(){if pairings.get(id)?.is_none(){break;}}
                         if subscriptions.contains(&event.0) {
                             let payload=json!({"characteristics":[event_value(event.0,&event.1)]}).to_string().into_bytes();
@@ -337,10 +350,7 @@ async fn serve_connection(
                             write_event(&mut stream, records, payload).await?;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        break; // Reconnect and resynchronize after missed transitions.
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    None => break, // Closed or lagged: reconnect and read a fresh snapshot.
                 }
             }
             changed = pairing_changes.changed(), if session.state().is_authenticated() => {
@@ -571,9 +581,16 @@ impl Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct WritePreparation {
+    ttl: u64,
+    pid: u64,
+}
+
 struct DispatchResult {
     response: Response,
     close_after_response: bool,
+    preparation: Option<WritePreparation>,
 }
 
 impl DispatchResult {
@@ -581,6 +598,7 @@ impl DispatchResult {
         Self {
             response,
             close_after_response: false,
+            preparation: None,
         }
     }
 
@@ -588,6 +606,7 @@ impl DispatchResult {
         Self {
             response,
             close_after_response: true,
+            preparation: None,
         }
     }
 }
@@ -602,6 +621,17 @@ async fn dispatch_request(
     subscriptions: &mut HashSet<(u64, u64)>,
 ) -> DispatchResult {
     let (pair_setup, pair_verify) = pair_protocols;
+    #[cfg(feature = "session-trace")]
+    if session.state().is_authenticated() {
+        let operation = match (request.method.as_str(), request.target.split('?').next()) {
+            ("GET", Some("/accessories")) => "inventory",
+            ("GET", Some("/characteristics")) => "read",
+            ("PUT", Some("/characteristics")) => "write-or-subscribe",
+            ("PUT", Some("/prepare")) => "prepare",
+            _ => "other",
+        };
+        println!("HomeKit authenticated operation={operation}");
+    }
     match (
         request.method.as_str(),
         request.target.split('?').next().unwrap_or(""),
@@ -673,6 +703,14 @@ async fn dispatch_request(
             json!({"status": -70401, "message": "Connection Authorization Required"}),
         )),
         ("GET", "/accessories") => DispatchResult::keep(Response::json(200, bridge.description())),
+        ("PUT", "/prepare") => match serde_json::from_slice::<WritePreparation>(&request.body) {
+            Ok(preparation) if preparation.ttl <= (1_u64 << 53) - 1 => DispatchResult {
+                response: Response::json(200, json!({"status":0})),
+                close_after_response: false,
+                preparation: Some(preparation),
+            },
+            _ => DispatchResult::keep(Response::plain(400, vec![])),
+        },
         ("GET", "/characteristics") => DispatchResult::keep(characteristics_response(
             &request.target,
             bridge,
@@ -687,6 +725,7 @@ async fn dispatch_request(
                     .controller_id()
                     .and_then(|id| pairings.get(id).ok().flatten())
                     .is_some_and(|p| p.admin),
+                session,
             )
             .await,
         ),
@@ -881,12 +920,20 @@ async fn write_characteristics(
     bridge: &HapBridge,
     subs: &mut HashSet<(u64, u64)>,
     admin: bool,
+    session: &mut Session,
 ) -> Response {
     let Ok(doc) = serde_json::from_slice::<Value>(body) else {
         return Response::plain(400, vec![]);
     };
     let Some(items) = doc["characteristics"].as_array() else {
         return Response::plain(400, vec![]);
+    };
+    let timed = match doc.get("pid") {
+        None => None,
+        Some(pid) => match pid.as_u64() {
+            Some(pid) => Some(session.consume_write(pid)),
+            None => return Response::plain(400, vec![]),
+        },
     };
     let mut failed = false;
     let mut entries = Vec::new();
@@ -896,8 +943,14 @@ async fn write_characteristics(
         };
         let key = (aid, iid);
         let result = async {
+            if timed == Some(false) {
+                return Err(-70410);
+            }
             if let Some(v) = item.get("value") {
                 bridge.permits(key, "pw")?;
+                if timed.is_none() && bridge.permits(key, "tw").is_ok() {
+                    return Err(-70410);
+                }
                 if !admin {
                     return Err(-70401);
                 }
@@ -916,6 +969,11 @@ async fn write_characteristics(
             Ok(())
         }
         .await;
+        #[cfg(feature = "session-trace")]
+        if item.get("value").is_some() {
+            println!("HomeKit value write aid={aid} iid={iid} admin={admin} status={}",
+                result.as_ref().err().copied().unwrap_or(0));
+        }
         failed |= result.is_err();
         entries.push(json!({"aid":aid,"iid":iid,"status":result.err().unwrap_or(0)}));
     }

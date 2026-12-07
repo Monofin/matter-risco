@@ -78,6 +78,28 @@ def setup_code():
             return code[:3] + "-" + code[3:5] + "-" + code[5:]
 
 
+def apple_profile(old, enabled):
+    if not old:
+        raise ValueError("Configure a panel first")
+    apple = old.get("apple_home")
+    if apple is None:
+        if not enabled:
+            return old
+        code = setup_code()
+        while code == old["homekit_code"]:
+            code = setup_code()
+        apple = dict(setup_code=code, allow_control=False)
+    return dict(old, apple_home=dict(apple, enabled=enabled))
+
+
+def save_apple_card(path, profile):
+    apple = profile.get("apple_home")
+    if not apple or not apple["enabled"]:
+        raise ValueError("Apple endpoint is disabled")
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+        print("Risco Apple " + profile["instance"][:6], apple["setup_code"], sep="\n", file=f)
+
+
 def zone_assignments(zones):
     if not isinstance(zones, dict):
         raise ValueError("Expected zone numbers with detector functions")
@@ -172,9 +194,40 @@ def read_profile(args):
     return make_profile(panel, zones)
 
 
+def prepare_loader(console, args):
+    """Finish the current session, or return status directly on supported firmware."""
+    try:
+        capabilities = console.request({"op": "partition"})
+    except TimeoutError:
+        if not (args.offline_reset or args.manual or args.ha_entries or args.profile_stdin):
+            raise ValueError("USB management unavailable; use --offline-reset for a stopped appliance")
+        capabilities = {}
+    if capabilities.get("prepare_reset"):
+        if args.status and not (args.apple_card or args.matter_card or args.pairing_card):
+            state = console.request({"op": "profile_status"})
+            apple = ("control enabled" if state["apple_control"] else "read-only") if state["apple_enabled"] else "disabled"
+            return (f"Profile generation {state['generation']}; {state['zones']} detector assignments; "
+                    f"panel {'active' if state['active'] else 'in standby'}; "
+                    f"control {'enabled' if state['control'] else 'disabled'}; "
+                    f"Matter {'enabled' if state['matter'] else 'disabled'}; Apple endpoint {apple}")
+        if console.request({"op": "prepare_reset"}, timeout=28).get("ready") is not True:
+            raise ValueError("Panel session could not be released")
+
+    return None
+
+
 def run(args):
     import esptool
     from contextlib import redirect_stdout
+    from risco_zones import Console
+
+    console = Console(args.port)
+    try:
+        status = prepare_loader(console, args)
+        if status is not None:
+            return status
+    finally:
+        console.port.close()
 
     private_terminal = sys.stdout.isatty()
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
@@ -202,10 +255,14 @@ def run(args):
                     args.status
                     or args.show_setup_code
                     or args.pairing_card
+                    or (args.apple_card and not args.enable_apple_home)
                     or args.matter_card
                 ):
                     if not old:
                         return "Unconfigured"
+                    if args.apple_card:
+                        save_apple_card(args.apple_card, old)
+                        return "Private Apple Home pairing card saved"
                     if args.matter_card:
                         setup = old.get("matter")
                         if not setup:
@@ -242,8 +299,10 @@ def run(args):
                                 "Show the setup code only on a private terminal"
                             )
                         return old["homekit_code"]
+                    apple = old.get("apple_home", {})
+                    apple_state = ("control enabled" if apple.get("allow_control") else "read-only") if apple.get("enabled") else "disabled"
                     matter = "enabled" if old.get("matter") else "disabled"
-                    return f"Profile generation {seq}; {len(old['zones'])} detector assignments; panel {'active' if old['active'] else 'in standby'}; control {'enabled' if old['allow_control'] else 'disabled'}; Matter {matter}"
+                    return f"Profile generation {seq}; {len(old['zones'])} detector assignments; panel {'active' if old['active'] else 'in standby'}; control {'enabled' if old['allow_control'] else 'disabled'}; Matter {matter}; Apple endpoint {apple_state}"
                 if args.zone_overrides is not None:
                     if not old:
                         raise ValueError("Configure a panel first")
@@ -252,6 +311,14 @@ def run(args):
                         zones=args.assignments,
                         configuration_number=old["configuration_number"] % 65535 + 1,
                     )
+                elif args.enable_apple_home or args.disable_apple_home:
+                    new = apple_profile(old, args.enable_apple_home)
+                    if args.apple_card:
+                        save_apple_card(args.apple_card, new)
+                elif args.enable_apple_control or args.disable_apple_control:
+                    if not old or not old.get("apple_home", {}).get("enabled"):
+                        raise ValueError("Enable the Apple endpoint first")
+                    new = dict(old, apple_home=dict(old["apple_home"], allow_control=args.enable_apple_control))
                 elif args.enable_matter or args.disable_matter:
                     if not old:
                         raise ValueError("Configure a panel first")
@@ -278,6 +345,8 @@ def run(args):
                 else:
                     new = args.profile
                     if old and new["panel"]["serial"] == old["panel"]["serial"]:
+                        if old.get("apple_home"):
+                            new["apple_home"] = old["apple_home"]
                         if old.get("matter"):
                             new["matter"] = old["matter"]
                         new.update(
@@ -304,6 +373,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", required=True, help="USB serial path for this appliance")
+    p.add_argument("--offline-reset", action="store_true", help="Allow loader access when a stopped appliance cannot answer USB management")
     action = p.add_mutually_exclusive_group(required=True)
     for name in (
         "manual",
@@ -312,6 +382,10 @@ def main():
         "standby",
         "status",
         "show-setup-code",
+        "enable-apple-home",
+        "disable-apple-home",
+        "enable-apple-control",
+        "disable-apple-control",
         "enable-matter",
         "disable-matter",
         "enable-control",
@@ -334,12 +408,15 @@ def main():
         type=Path,
         help="Replace reviewed per-zone detector assignments without changing credentials",
     )
+    p.add_argument("--apple-card", type=Path, help="Write a private Apple pairing card with --enable-apple-home or --status")
     p.add_argument(
         "--zones",
         type=Path,
         help="JSON mapping of panel zone numbers to kinds and names",
     )
     args = p.parse_args()
+    if args.apple_card and not (args.enable_apple_home or args.status):
+        p.error("--apple-card requires --enable-apple-home or --status")
     try:
         if args.zone_overrides is not None:
             args.assignments = zone_assignments(

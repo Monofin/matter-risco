@@ -10,7 +10,6 @@ use std::{
     net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tokio::sync::watch;
 
@@ -87,6 +86,7 @@ async fn main() -> Result<()> {
             risco_local::Session::connect(cfg.panel_address, &cfg.panel_serial, code.trim())
                 .await?;
         let inventory = panel.discover(&Default::default(), |_| Ok(())).await?;
+        panel.disconnect().await?;
         serde_json::to_writer_pretty(io::stdout().lock(), &inventory)?;
         println!();
         return Ok(());
@@ -112,7 +112,9 @@ async fn main() -> Result<()> {
     let partition = hk
         .as_ref()
         .and_then(|_| cfg.homekit.as_ref().map(|h| h.partition_id));
+    let (stop, mut stopping) = watch::channel(false);
     let radio = async {
+        let mut retry = risco_local::ReconnectDelay::default();
         if inspect {
             for &id in &settings.zones {
                 write_sample(&zones, id, &mut io::stdout())?;
@@ -120,26 +122,56 @@ async fn main() -> Result<()> {
         }
         loop {
             let (commands, mut requests) = tokio::sync::mpsc::channel(1);
-            let result =
-                risco_local::run_session(&settings, code.trim(), partition, &mut requests, |obs| {
-                    if let Some(h) = &hk {
-                        h.diagnostic_observation(obs);
-                    }
-                    if let (Some(h), risco_local::Observation::Partition(state)) = (&hk, obs) {
-                        h.partition(Some(state), Some(&commands));
-                    }
-                    if let Some(id) = zones.update(obs) {
-                        if let Some(h) = &hk {
-                            h.zone(id, &zones);
-                        }
-                        tx.send_if_modified(|contacts| zones.update_matter(id, contacts));
-                        if inspect {
-                            write_sample(&zones, id, &mut io::stdout())?;
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
+            if *stopping.borrow() {
+                return Ok(());
+            }
+            let result: io::Result<()> = async {
+                let mut session = risco_local::Session::connect(
+                    settings.address,
+                    &settings.expected_serial,
+                    code.trim(),
+                )
+                .await?;
+                let stopped = session
+                    .monitor_until(
+                        &settings.zones,
+                        partition,
+                        &mut requests,
+                        false,
+                        async {
+                            let _ = stopping.wait_for(|requested| *requested).await;
+                        },
+                        |obs| {
+                            if let Some(h) = &hk {
+                                h.diagnostic_observation(obs);
+                            }
+                            if let (Some(h), risco_local::Observation::Partition(state)) =
+                                (&hk, obs)
+                            {
+                                h.partition(Some(state), Some(&commands));
+                            }
+                            if let Some(id) = zones.update(obs) {
+                                if let Some(h) = &hk {
+                                    h.zone(id, &zones);
+                                }
+                                tx.send_if_modified(|contacts| zones.update_matter(id, contacts));
+                                if inspect {
+                                    write_sample(&zones, id, &mut io::stdout())?;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await;
+                if session.snapshot_complete() {
+                    retry.connected();
+                }
+                if stopped? {
+                    session.disconnect().await?;
+                }
+                Ok(())
+            }
+            .await;
             zones.offline();
             drop(requests);
             if let Some(h) = &hk {
@@ -155,6 +187,9 @@ async fn main() -> Result<()> {
                     write_sample(&zones, id, &mut io::stdout())?;
                 }
             }
+            if *stopping.borrow() {
+                return result.map_err(Into::into);
+            }
             if let Err(err) = result {
                 eprintln!("local panel session ended: {:?}", err.kind());
                 if matches!(
@@ -164,7 +199,10 @@ async fn main() -> Result<()> {
                     return Err(err.into());
                 }
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = stopping.changed() => return Ok(()),
+                _ = tokio::time::sleep(retry.next_delay()) => (),
+            }
         }
     };
     let serve = async {
@@ -184,7 +222,23 @@ async fn main() -> Result<()> {
         .await
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let result = tokio::select! { r=radio=>r, r=serve=>r, r=tokio::signal::ctrl_c()=>Ok(r?), _=term.recv()=>Ok(()) };
+    let result = {
+        tokio::pin!(radio);
+        let finishing = tokio::select! {
+            r = &mut radio => Ok(Some(r)),
+            r = serve => r.map(|_| None),
+            r = tokio::signal::ctrl_c() => r.map(|_| None).map_err(Into::into),
+            _ = term.recv() => Ok(None),
+        };
+        match finishing {
+            Ok(Some(result)) => result,
+            reason => {
+                stop.send_replace(true);
+                let cleanup = radio.await;
+                reason.and(cleanup)
+            }
+        }
+    };
     if let Some(h) = hk {
         h.server.shutdown().await?;
     }

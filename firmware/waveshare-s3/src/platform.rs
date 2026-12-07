@@ -1,11 +1,12 @@
 use async_trait::async_trait;
+use esp_idf_svc::sys;
 use esp_idf_svc::{mdns::EspMdns, nvs::EspDefaultNvs};
 use hap_ip::{
     error::HapError,
     mdns::{HapServiceRecord, MdnsAdvertiser},
     pairing::PairingBlob,
 };
-use std::{fmt, sync::Mutex};
+use std::{collections::BTreeSet, ffi::CString, fmt, ptr, sync::Mutex};
 
 pub struct Pairings(pub Mutex<EspDefaultNvs>);
 impl fmt::Debug for Pairings {
@@ -37,12 +38,12 @@ impl PairingBlob for Pairings {
     }
 }
 pub struct Advertiser {
-    mdns: Mutex<(EspMdns, bool)>,
+    mdns: Mutex<(EspMdns, BTreeSet<String>)>,
 }
 impl Advertiser {
     pub fn new(mdns: EspMdns) -> Self {
         Self {
-            mdns: Mutex::new((mdns, false)),
+            mdns: Mutex::new((mdns, BTreeSet::new())),
         }
     }
 }
@@ -58,25 +59,57 @@ impl MdnsAdvertiser for Advertiser {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        if entry.1 {
-            entry
-                .0
-                .set_service_txt("_hap", "_tcp", &txt)
+        if entry.1.contains(&r.instance_name) {
+            // The high-level TXT setter selects by service type alone.
+            let name = CString::new(r.instance_name.as_str()).map_err(mdns_error)?;
+            let strings = txt
+                .iter()
+                .map(|(k, v)| Ok((CString::new(*k)?, CString::new(*v)?)))
+                .collect::<Result<Vec<_>, std::ffi::NulError>>()
                 .map_err(mdns_error)?;
+            let mut items: Vec<_> = strings
+                .iter()
+                .map(|(k, v)| sys::mdns_txt_item_t {
+                    key: k.as_ptr(),
+                    value: v.as_ptr(),
+                })
+                .collect();
+            let count = items.len().try_into().map_err(mdns_error)?;
+            // IDF copies the items before returning. A null host selects this appliance.
+            sys::esp!(unsafe {
+                sys::mdns_service_txt_set_for_host(
+                    name.as_ptr(),
+                    c"_hap".as_ptr(),
+                    c"_tcp".as_ptr(),
+                    ptr::null(),
+                    items.as_mut_ptr(),
+                    count,
+                )
+            })
+            .map_err(mdns_error)?;
         } else {
             entry
                 .0
                 .add_service(Some(&r.instance_name), "_hap", "_tcp", r.port, &txt)
                 .map_err(mdns_error)?;
-            entry.1 = true;
+            entry.1.insert(r.instance_name.clone());
         }
         Ok(())
     }
-    async fn retract(&self, _: &str) -> Result<(), HapError> {
+    async fn retract(&self, instance: &str) -> Result<(), HapError> {
         let mut entry = self.mdns.lock().map_err(mdns_error)?;
-        if entry.1 {
-            entry.0.remove_service("_hap", "_tcp").map_err(mdns_error)?;
-            entry.1 = false;
+        if entry.1.contains(instance) {
+            let name = CString::new(instance).map_err(mdns_error)?;
+            sys::esp!(unsafe {
+                sys::mdns_service_remove_for_host(
+                    name.as_ptr(),
+                    c"_hap".as_ptr(),
+                    c"_tcp".as_ptr(),
+                    ptr::null(),
+                )
+            })
+            .map_err(mdns_error)?;
+            entry.1.remove(instance);
         }
         Ok(())
     }

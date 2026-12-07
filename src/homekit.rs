@@ -35,7 +35,7 @@ impl PartialSet {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HomeKitConfig {
     pub name: String,
@@ -60,6 +60,7 @@ const TARGET: Key = (2, 11);
 
 #[derive(Default)]
 struct CommandGate {
+    control: bool,
     partial_set: PartialSet,
     bypass_switches: BTreeSet<u16>,
     sender: Mutex<Option<mpsc::Sender<TargetRequest>>>,
@@ -71,6 +72,9 @@ impl Control for CommandGate {
         // Identify requests have no physical actuator on a software bridge.
         if key.1 == 7 && value == &Value::Bool(true) {
             return Ok(());
+        }
+        if !self.control {
+            return Err(-70401); // Insufficient privileges on this endpoint.
         }
         let target = if key == TARGET {
             Target::Partition(match value.as_u64() {
@@ -123,7 +127,6 @@ impl Control for CommandGate {
 pub struct HomeKit {
     db: HapBridge,
     gate: Arc<CommandGate>,
-    control: bool,
     pub server: HapServerHandle,
 }
 impl HomeKit {
@@ -177,7 +180,7 @@ impl HomeKit {
             Mode::Away => 1,
             Mode::Disarmed => 3,
         });
-        *self.gate.sender.lock().expect("command gate") = if self.control && mode.is_some() {
+        *self.gate.sender.lock().expect("command gate") = if self.gate.control && mode.is_some() {
             sender.cloned()
         } else {
             None
@@ -281,6 +284,10 @@ pub async fn start(
         pairing::SetupCode,
     };
     use std::fs;
+    ensure!(
+        !config.bind.ip().is_unspecified(),
+        "set an explicit address to advertise for HomeKit"
+    );
     let path = dir.join("hap-pairings.json");
     let store = if path.try_exists()? {
         PairingStore::open(&path)?
@@ -320,9 +327,8 @@ pub async fn start_with_store(
     ensure!(
         config.partition_id > 0
             && config.configuration_number > 0
-            && config.bind.port() > 0
-            && !config.bind.ip().is_unspecified(),
-        "set a partition, configuration number and explicit HomeKit listen address"
+            && config.bind.port() > 0,
+        "set a partition, configuration number and HomeKit listen port"
     );
     ensure!(
         !config.name.is_empty() && !config.partition_name.is_empty(),
@@ -337,6 +343,7 @@ pub async fn start_with_store(
         .unwrap_or(1)
         .into();
     let gate = Arc::new(CommandGate {
+        control: config.allow_partition_control,
         partial_set: config.partial_set,
         bypass_switches: config
             .bypass_switches
@@ -360,7 +367,6 @@ pub async fn start_with_store(
     Ok(HomeKit {
         db,
         gate,
-        control: config.allow_partition_control,
         server,
     })
 }

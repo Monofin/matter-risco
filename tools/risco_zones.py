@@ -22,12 +22,12 @@ class Console:
         self.port.open()
         self.lock = threading.Lock()
 
-    def request(self, op):
+    def request(self, op, timeout=6):
         with self.lock:
             token = secrets.randbits(32)
             request = json.dumps([token, op], separators=(",", ":")).encode("ascii")
             self.port.write(b"RZ1 " + request + b"\n")
-            deadline = time.monotonic() + 6
+            deadline = time.monotonic() + timeout
             line = bytearray()
             while time.monotonic() < deadline:
                 fragment = self.port.read_until(b"\n", 16384)

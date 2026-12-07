@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [features]
+session-trace = []
 default = ["hap-server"]
 hap-server = ["dep:httparse", "dep:mdns-sd"]
 

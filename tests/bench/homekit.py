@@ -28,6 +28,8 @@ class Panel:
         self.operations = []
         self.bypass_ops = []
         self.sessions = 0
+        self.logouts = 0
+        self.unnumbered_refusal = False
         self.ready = asyncio.Event()
         self.decline = False
         self.defer = False
@@ -57,7 +59,13 @@ class Panel:
                 response = self.fixture_response(cmd)
                 if response is not None:
                     pass
+                elif cmd == "DCN":
+                    self.logouts += 1
+                    response = "ACK"
                 elif cmd == "RID":
+                    # A previous transaction's positive or negative reply is unrelated to RID.
+                    w.write(c.encode(2, "ACK") + c.encode(2, "ACK", force_crypt=True)
+                            + c.encode(44, "N12"))
                     response = "RID=1234"
                 elif cmd in ("LCL", "RMT=" + self.code):
                     response = "ACK"
@@ -88,7 +96,12 @@ class Panel:
                     continue
                 else:
                     raise AssertionError("unexpected panel command")
-                w.write(c.encode(n, response, force_crypt=cmd != "RID"))
+                if self.unnumbered_refusal and cmd == "ARM=1":
+                    body = "N12\x17"
+                    encoded = (body + c._get_crc(body)).encode("ascii")
+                    w.write(b"\x02\x11" + c._encrypt_chars(encoded, True) + b"\x03")
+                else:
+                    w.write(c.encode(n, response, force_crypt=cmd != "RID"))
                 await w.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
@@ -106,6 +119,51 @@ async def until(predicate):
     async with asyncio.timeout(10):
         while not predicate():
             await asyncio.sleep(.03)
+
+
+async def check_handshake_deadline(directory, config):
+    """Unrelated replies cannot extend RID's deadline or advance authentication."""
+    session_done = asyncio.get_running_loop().create_future()
+    async def unrelated(reader, writer):
+        codec = RiscoCrypt()
+        codec.set_panel_id(0x1234)
+        try:
+            first = await reader.readuntil(b"\x03")
+            num, name, valid = codec.decode(first)
+            assert (num, name, valid) == (1, "RID", True)
+            # Keep delivering valid unrelated replies beyond the original deadline.
+            while True:
+                writer.write(codec.encode(2, "ACK"))
+                await writer.drain()
+                try:
+                    more = await asyncio.wait_for(reader.read(1), 0.25)
+                except asyncio.TimeoutError:
+                    continue
+                assert not more, "unexpected second command before a matching RID"
+                break
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            session_done.set_exception(exc)
+        finally:
+            writer.close()
+            if not session_done.done():
+                session_done.set_result(None)
+
+    async with await asyncio.start_server(unrelated, HOST, 0) as server:
+        cfg = dict(config, panel_address=f"{HOST}:{server.sockets[0].getsockname()[1]}")
+        (directory/"bridge.json").write_text(json.dumps(cfg))
+        proc = await asyncio.create_subprocess_exec(*sys.argv[1:], str(directory), "--inventory",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            async with asyncio.timeout(15):
+                _, err = await proc.communicate()
+                await session_done
+            assert proc.returncode and b"timed out" in err.lower(), err
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
 
 async def trial(directory):
@@ -126,6 +184,7 @@ async def trial(directory):
         "homekit":{"name":"Bench Risco","bind":f"{HOST}:51826","partition_id":1,
                    "partition_name":"Bench partition","allow_partition_control":True, "partial_set":"night", "bypass_switches":[1]}
     }
+    await check_handshake_deadline(directory, config)
     (directory/"bridge.json").write_text(json.dumps(config))
     async def start():
         panel.ready.clear()
@@ -248,12 +307,46 @@ async def trial(directory):
         await panel.push("PSTT1=ER")
         assert await pairing.put_characteristics([(*target,0)])
         assert not panel.operations
+        async def prepare(pid, ttl):
+            reply = await pairing.connection.put_json("/prepare", {"ttl": ttl, "pid": pid})
+            assert reply == {"status": 0}
+
+        async def execute_night(pid):
+            return await pairing.connection.put_json("/characteristics", {
+                "pid": pid, "characteristics": [{"aid": target[0], "iid": target[1], "value": 2}]
+            })
+
+        rejected = {"characteristics": [{"aid": target[0], "iid": target[1], "status": -70410}]}
+        pid = (1 << 64) - 1
+        await prepare(pid, 5)
+        await asyncio.sleep(0.025)
+        assert await execute_night(pid) == rejected
+        await prepare(pid, 5000)
+        await prepare(17, 5000)
+        assert await execute_night(pid) == rejected
+        assert await execute_night(17) == rejected
+        await prepare(pid, 5000)
+        await pairing.close()
+        pairing = IpPairing(ctl, data)
+        await read(current)  # Verify a new encrypted connection.
+        assert await execute_night(pid) == rejected
+        assert not panel.operations
         for value in (1,2,3):
-            assert not await pairing.put_characteristics([(*target,value)])
+            if value == 2:
+                await prepare(pid, 5000)
+                assert await execute_night(pid) == {}
+                assert await execute_night(pid) == rejected
+            else:
+                assert not await pairing.put_characteristics([(*target,value)])
             assert (await read(current))["value"]==value
         assert panel.operations==["ARM=1","STAY=1","DISARM=1"]
         panel.decline=True
+        panel.unnumbered_refusal=True
+        sessions = panel.sessions
         assert await pairing.put_characteristics([(*target,1)])
+        await panel.push("PSTT1=ER")
+        assert panel.sessions == sessions
+        panel.unnumbered_refusal=False
         assert (await read(current))["value"]==3
         panel.decline = False
         panel.defer = True
@@ -277,6 +370,7 @@ async def trial(directory):
         await pairing.close()
         proc.terminate()
         await proc.wait()
+        assert panel.logouts == 1, "SIGTERM should log out exactly once"
         # Reuse the pairing after removing permission to control this partition.
         del config["homekit"]["allow_partition_control"]
         del config["homekit"]["partial_set"]
@@ -293,7 +387,10 @@ async def trial(directory):
         assert await pairing.put_characteristics([(*bypass,True)])
         assert len(panel.bypass_ops)==4
         operations_before = list(panel.operations)
-        assert await pairing.put_characteristics([(*target, 1)])
+        denied = await pairing.put_characteristics([(*target, 1)])
+        assert denied[target]["status"] == -70401
+        await prepare(pid, 5000)
+        assert (await execute_night(pid))["characteristics"][0]["status"] == -70401
         assert panel.operations == operations_before
         assert (await read(current))["value"]==3
         await pairing.close()

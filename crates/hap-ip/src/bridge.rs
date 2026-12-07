@@ -3,13 +3,60 @@ use crate::mdns::HapServiceRecord;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, RwLock},
 };
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 
 pub type Key = (u64, u64);
 pub type Event = (Key, Value);
+// A single watch lock protects the history. Per-slot pthread mutexes cost
+// scarce internal RAM on ESP-IDF even when the payloads live in PSRAM.
+const EVENT_CAPACITY: usize = 256;
+#[derive(Default)]
+struct EventHistory {
+    next: u64,
+    events: VecDeque<Event>,
+}
+impl EventHistory {
+    fn push(&mut self, event: Event) {
+        if self.events.len() == EVENT_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
+pub(crate) struct EventReceiver {
+    history: watch::Receiver<EventHistory>,
+    cursor: u64,
+}
+impl EventReceiver {
+    fn new(history: watch::Receiver<EventHistory>) -> Self {
+        let cursor = history.borrow().next;
+        Self { history, cursor }
+    }
+
+    /// A lagging subscriber must reconnect and read current characteristics.
+    pub(crate) async fn recv(&mut self) -> Option<Event> {
+        loop {
+            {
+                let history = self.history.borrow_and_update();
+                let pending = history.next.wrapping_sub(self.cursor);
+                if pending > history.events.len() as u64 {
+                    return None;
+                }
+                if pending != 0 {
+                    let index = history.events.len() - pending as usize;
+                    self.cursor = self.cursor.wrapping_add(1);
+                    return Some(history.events[index].clone());
+                }
+            }
+            self.history.changed().await.ok()?;
+        }
+    }
+}
 #[async_trait]
 pub trait Control: Send + Sync {
     /// Return a HAP status code if the accessory cannot complete the operation.
@@ -22,7 +69,7 @@ pub struct HapBridge {
     schema: Arc<Value>,
     values: Arc<RwLock<BTreeMap<Key, Value>>>,
     metadata: Arc<BTreeMap<Key, Value>>,
-    events: broadcast::Sender<Event>,
+    events: watch::Sender<EventHistory>,
     pub(crate) control: Arc<dyn Control>,
 }
 impl HapBridge {
@@ -58,7 +105,7 @@ impl HapBridge {
             schema: Arc::new(schema),
             values: Arc::new(RwLock::new(values)),
             metadata: Arc::new(metadata),
-            events: broadcast::channel(256).0,
+            events: watch::channel(EventHistory::default()).0,
             control,
         })
     }
@@ -67,12 +114,15 @@ impl HapBridge {
         if let Some(old) = values.get_mut(&key) {
             if *old != value {
                 *old = value.clone();
-                let _ = self.events.send((key, value));
+                if self.events.receiver_count() != 0 {
+                    self.events
+                        .send_modify(|history| history.push((key, value)));
+                }
             }
         }
     }
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+    pub(crate) fn subscribe_events(&self) -> EventReceiver {
+        EventReceiver::new(self.events.subscribe())
     }
     pub(crate) fn description(&self) -> Value {
         let mut db = (*self.schema).clone();
@@ -123,5 +173,26 @@ pub(crate) fn event_value((aid, iid): Key, value: &Value) -> Value {
         json!({"aid":aid,"iid":iid,"status":-70402})
     } else {
         json!({"aid":aid,"iid":iid,"value":value})
+    }
+}
+
+#[cfg(test)]
+mod event_history_tests {
+    use super::*;
+    #[tokio::test]
+    async fn subscribers_read_in_order_and_an_overrun_requires_resync() {
+        let (sender, _) = watch::channel(EventHistory::default());
+        let mut first = EventReceiver::new(sender.subscribe());
+        sender.send_modify(|h| h.push(((2, 10), json!(0))));
+        let mut second = EventReceiver::new(sender.subscribe());
+        for n in 1..=EVENT_CAPACITY {
+            sender.send_modify(|h| h.push(((2, 10), json!(n))));
+        }
+        assert!(first.recv().await.is_none());
+        for n in 1..=EVENT_CAPACITY {
+            assert_eq!(second.recv().await, Some(((2, 10), json!(n))));
+        }
+        drop(sender);
+        assert!(second.recv().await.is_none());
     }
 }

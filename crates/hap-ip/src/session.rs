@@ -3,6 +3,7 @@
 
 use crate::crypto::SessionKeys;
 use crate::error::HapError;
+use std::time::{Duration, Instant};
 
 /// Authentication phase of one TCP connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,7 @@ impl SessionState {
 pub struct Session {
     state: SessionState,
     pending_keys: Option<SessionKeys>,
+    prepared_write: Option<(u64, Instant, Duration)>,
 }
 
 impl Default for Session {
@@ -47,6 +49,7 @@ impl Session {
         Self {
             state: SessionState::Connected,
             pending_keys: None,
+            prepared_write: None,
         }
     }
 
@@ -86,6 +89,16 @@ impl Session {
         self.pending_keys.take()
     }
 
+    pub(crate) fn prepare_write(&mut self, pid: u64, ttl: Duration) {
+        self.prepared_write = Some((pid, Instant::now(), ttl));
+    }
+
+    pub(crate) fn consume_write(&mut self, pid: u64) -> bool {
+        self.prepared_write.take().is_some_and(|(expected, start, ttl)| {
+            expected == pid && start.elapsed() < ttl
+        })
+    }
+
     pub fn reset_pairing(&mut self) -> Result<(), HapError> {
         match self.state {
             SessionState::PairSetup | SessionState::PairVerify => {
@@ -101,6 +114,7 @@ impl Session {
     }
 
     pub fn close(&mut self) {
+        self.prepared_write = None;
         self.pending_keys = None;
         self.state = SessionState::Closing;
     }

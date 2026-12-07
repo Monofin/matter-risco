@@ -6,9 +6,10 @@ The Waveshare ESP32-S3-ETH uses the W5500 Ethernet controller, 16 MiB flash and 
 
 Use the Espressif Xtensa Rust 1.95.0.0 toolchain with rust-src, ldproxy, ESP-IDF 5.4.1 and its matching C tools. Run the following inside this directory with the IDF environment active.
 
-Keep the Tokio package optimisation specified in `Cargo.toml`. On this board, Tokio 1.51.6 with the default size-optimised release profile faulted in `CurrentThread::new` before the HomeKit listener started. The same lockfile booted with Tokio compiled at optimisation level 1. Recheck USB configuration readback and the live HomeKit listener after changing the toolchain, runtime or release profile.
+The ESP32 build uses a small calling-convention patch to the pinned Tokio source. Its scheduler constructor takes the final three options together so its arguments fit the Xtensa windowed ABI registers. This avoids the over-aligned stack argument fault documented in [LLVM issue 208946](https://github.com/llvm/llvm-project/issues/208946). Prepare the dependency with Python 3.12+ and Git. An existing Tokio crate archive can be supplied as the script’s first argument for offline builds. The script verifies the upstream checksum before applying the patch. The host build uses upstream Tokio.
 
 ```sh
+python3 prepare_tokio.py
 ESP_IDF_VERSION=v5.4.1 ESP_IDF_TOOLS_INSTALL_DIR=fromenv cargo +esp build --release --locked
 esptool --chip esp32s3 elf2image --flash-mode dio --flash-freq 40m --flash-size 16MB \
   -o app.bin target/xtensa-esp32s3-espidf/release/risco-appliance
@@ -37,6 +38,8 @@ The Linux inspection command `matter-risco STATE_DIR --inventory` reads the same
 Pipe a JSON object with `panel` and optional `zones` to `--profile-stdin` for a selective import. While in standby the appliance advertises its cached HomeKit accessories and reports their readings unavailable.
 
 Use `--activate` when the panel session is available. Use `--standby` to release it. HomeKit control is a separate local option, `--enable-control` or `--disable-control`. Enabling it grants authorised paired HomeKit controllers the ability to request a mode change using the stored panel credential. The panel must confirm the new state. Check the existing alarm access policy before granting this permission.
+
+A second native HomeKit endpoint can serve Apple Home while HA keeps its existing pairing. Run the USB setup tool with `--enable-apple-home --apple-card /private/path/apple-card`. The card names the accessory and contains its setup code. Pair that accessory in Apple Home. It listens on TCP 51827 and has its own persistent identity and controller list. Both endpoints share one panel connection. The Apple endpoint starts read-only. Use `--enable-apple-control` or `--disable-apple-control` for its partition and configured bypass writes. The original endpoint's control setting is independent. Use `--disable-apple-home` to withdraw the second endpoint and retain its pairing for later. USB profile changes restart the appliance, briefly interrupting both connections. Keep existing scene accessories until their replacements have been checked in Apple Home.
 
 Matter is opt-in using `--enable-matter`. It shares the panel readings and publishes supported sensor endpoints. `--matter-card PATH` saves the private commissioning parameters. `--disable-matter` stops the Matter service. Controller fabrics persist until removed by the controller. The bench build uses the upstream Matter development attestation identity.
 

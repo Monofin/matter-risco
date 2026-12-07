@@ -18,7 +18,16 @@ pub struct MatterSetup {
     pub discriminator: u16,
 }
 #[derive(Deserialize)]
+pub struct AppleHome {
+    pub enabled: bool,
+    pub setup_code: String,
+    pub allow_control: bool,
+}
+#[derive(Deserialize)]
 pub struct Profile {
+    #[serde(skip)]
+    pub generation: u32,
+    pub apple_home: Option<AppleHome>,
     pub matter: Option<MatterSetup>,
     pub panel: Panel,
     pub zones: BTreeMap<u16, ZoneConfig>,
@@ -63,12 +72,13 @@ pub fn load() -> Result<Profile> {
             }
         }
     }
-    let (_, profile) = latest.context("waiting for a USB configuration")?;
+    let (generation, mut profile) = latest.context("waiting for a USB configuration")?;
     ensure!(
         profile.instance.len() == 24
             && profile.instance.bytes().all(|b| b.is_ascii_hexdigit())
             && profile.partition > 0,
         "invalid USB profile"
     );
+    profile.generation = generation;
     Ok(profile)
 }
