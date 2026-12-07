@@ -32,6 +32,26 @@ async def verify():
         while not (work/"opened").exists():await asyncio.sleep(.05)
         async with asyncio.timeout(8):
             while await readings()!=(False,1,True):await asyncio.sleep(.05)
+        import matter_surface
+        await matter_surface.verify([ctrl],77,work,pathlib.Path(__file__).with_name("golden")/"risco-bench-surface.json",
+                                    "commission",[(work/"instance").read_text().strip()])
+        reach=C.BridgedDeviceBasicInformation.Attributes.Reachable
+        async def reachable():
+            r=await ctrl.ReadAttribute(77,[(ep,reach) for ep in (2,4,6)])
+            return tuple(r[ep][C.BridgedDeviceBasicInformation][reach] for ep in (2,4,6))
+        assert await reachable()==(True,True,True)
+        (work/"lose-leak").touch()
+        while not (work/"leak-lost").exists():await asyncio.sleep(.05)
+        async with asyncio.timeout(8):
+            while await reachable()!=(True,True,False):await asyncio.sleep(.05)
+        # The last reading stays the attribute value while the zone is unknown.
+        assert await readings()==(False,1,True)
+        (work/"restore-leak").touch()
+        while not (work/"leak-restored").exists():await asyncio.sleep(.05)
+        async with asyncio.timeout(8):
+            while await reachable()!=(True,True,True):await asyncio.sleep(.05)
+        assert await readings()==(False,1,True)
+        print("PASS Risco Matter: unknown zone unreachable with last reading kept, then recovered",flush=True)
         (work/"matter-pass").touch()
 
 try:

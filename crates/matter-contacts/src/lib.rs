@@ -528,3 +528,158 @@ async fn serve_matter(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    //! Behaviour the shared Matter crate must keep for this bridge. These pin
+    //! today's semantics before the Matter layer moves; changing one is a
+    //! deliberate, reviewed decision, not a side effect of the move.
+    use super::*;
+
+    fn view(values: Readings, last_known: &[(u16, bool)]) -> View {
+        View {
+            values: RefCell::new(values),
+            last_known: RefCell::new(last_known.iter().copied().collect()),
+            identity: BTreeMap::new(),
+            basic_version: Dataver::new(0),
+            contact_version: Dataver::new(0),
+        }
+    }
+
+    #[test]
+    fn zone_ids_map_to_endpoints_after_the_aggregator() {
+        assert_eq!(endpoint(1), 2);
+        assert_eq!(endpoint(5), 6);
+        assert_eq!(endpoint(0xfffd), 0xfffe);
+    }
+
+    #[test]
+    fn contact_closed_is_boolean_state_true() {
+        assert!(boolean_state(ContactState::Closed));
+        assert!(!boolean_state(ContactState::Open));
+    }
+
+    #[test]
+    fn unknown_zone_reads_last_value_then_false() {
+        // Zone 1 never reported: reads false (open / no leak / unoccupied).
+        // Zone 5 reported true and is now unknown: keeps true.
+        let v = view(
+            Readings::from([(1, (Detector::Contact, None)), (5, (Detector::Leak, None))]),
+            &[(5, true)],
+        );
+        assert!(!v.last_known(endpoint(1)));
+        assert!(v.last_known(endpoint(5)));
+        assert_eq!(v.value(endpoint(5)), None);
+        // Endpoints outside the zone range never panic.
+        assert!(!v.last_known(0));
+        assert!(!v.last_known(1));
+    }
+
+    #[test]
+    fn current_reading_wins_over_last_known() {
+        let v = view(
+            Readings::from([(3, (Detector::Pir, Some(false)))]),
+            &[(3, true)],
+        );
+        assert!(!v.last_known(endpoint(3)));
+        assert_eq!(v.value(endpoint(3)), Some(false));
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    fn rejected(c: Commissioning<'_>, readings: Readings) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "matter-contacts-reject-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let (_tx, rx) = watch::channel(readings);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(serve_sensors(&dir, c, rx))
+            .expect_err("invalid setup must be rejected before serving");
+        let _ = std::fs::remove_dir_all(&dir);
+        error.to_string()
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn invalid_setup_is_rejected_before_serving() {
+        let one = || Readings::from([(1, (Detector::Contact, Some(true)))]);
+        let good = "0123456789abcdef01234567";
+        let c = |instance, passcode, discriminator, port| Commissioning {
+            instance,
+            passcode,
+            discriminator,
+            port,
+        };
+        // Instance identity is exactly 24 hex digits.
+        for instance in [
+            "0123456789abcdef0123456",
+            "0123456789abcdef012345678",
+            "0123456789abcdef0123456g",
+        ] {
+            assert!(rejected(c(instance, 20202021, 1, 5540), one()).contains("24 hex digits"));
+        }
+        // Setup codes: range, repeated digits and the two sequences.
+        for passcode in [
+            0, 99999999, 100000000, 11111111, 33333333, 12345678, 87654321,
+        ] {
+            assert!(rejected(c(good, passcode, 1, 5540), one()).contains("setup parameters"));
+        }
+        assert!(rejected(c(good, 20202021, 4096, 5540), one()).contains("setup parameters"));
+        assert!(rejected(c(good, 20202021, 1, 0), one()).contains("setup parameters"));
+        // Zones: at least one, IDs 1..=0xfffd.
+        assert!(rejected(c(good, 20202021, 1, 5540), Readings::new()).contains("contact IDs"));
+        for id in [0, 0xfffe] {
+            let zones = Readings::from([(id, (Detector::Contact, None))]);
+            assert!(rejected(c(good, 20202021, 1, 5540), zones).contains("contact IDs"));
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn interface_pinning_hides_other_interfaces() {
+        use rs_matter::dm::clusters::gen_diag::{InterfaceTypeEnum, NetifDiag, NetifInfo};
+        struct Two;
+        impl NetifDiag for Two {
+            fn netifs(
+                &self,
+                f: &mut dyn FnMut(&NetifInfo) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                for name in ["lan", "panel"] {
+                    f(&NetifInfo {
+                        name,
+                        operational: true,
+                        offprem_svc_reachable_ipv4: None,
+                        offprem_svc_reachable_ipv6: None,
+                        hw_addr: &[0; 8],
+                        ipv4_addrs: &[],
+                        ipv6_addrs: &[],
+                        netif_type: InterfaceTypeEnum::Ethernet,
+                        netif_index: 0,
+                    })?;
+                }
+                Ok(())
+            }
+        }
+        let seen = |name: Option<&str>| {
+            let mut names = Vec::new();
+            OnlyNetif {
+                inner: Two,
+                name: name.map(str::to_owned),
+            }
+            .netifs(&mut |n| {
+                names.push(n.name.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            names
+        };
+        assert_eq!(seen(None), ["lan", "panel"]);
+        assert_eq!(seen(Some("lan")), ["lan"]);
+        assert!(seen(Some("absent")).is_empty());
+    }
+}

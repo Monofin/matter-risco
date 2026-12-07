@@ -284,6 +284,7 @@ async def trial(directory):
         assert (await read(smoke))["value"] == 1
         if "MATTER_PROOF_DIR" in os.environ:
             work=Path(os.environ["MATTER_PROOF_DIR"])
+            (work/"instance").write_text(config["instance_id"])
             (work/"ready.tmp").write_text(str(config["passcode"]))
             (work/"ready.tmp").rename(work/"ready")
             async with asyncio.timeout(90):
@@ -295,6 +296,13 @@ async def trial(directory):
                 assert (await read((5,10)))["value"] is True
                 assert (await read((7,10)))["value"]==1
                 (work/"opened").touch()
+                # Matter keeps the last reading of a zone the panel stops reporting.
+                while not (work/"lose-leak").exists(): await asyncio.sleep(.05)
+                await panel.push("ZSTT5=L")
+                (work/"leak-lost").touch()
+                while not (work/"restore-leak").exists(): await asyncio.sleep(.05)
+                await panel.push("ZSTT5=O")
+                (work/"leak-restored").touch()
                 while not (work/"matter-pass").exists(): await asyncio.sleep(.05)
         # An unsolicited ordinary partial set is Night even without a HomeKit write.
         await panel.push("PSTT1=EH")
