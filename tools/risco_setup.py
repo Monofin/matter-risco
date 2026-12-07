@@ -134,7 +134,7 @@ def zone_assignments(zones):
 
 def make_profile(panel, zones):
     pin = str(panel["pin"])
-    if not (pin.isascii() and pin.isdigit() and 1 <= len(pin) <= 32):
+    if not (pin.isascii() and pin.isalnum() and 1 <= len(pin) <= 32):
         raise ValueError("Invalid local panel access code")
     host = panel["host"]
     port = panel["port"]

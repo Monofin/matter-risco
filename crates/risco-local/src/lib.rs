@@ -313,7 +313,7 @@ impl Session {
         code: &str,
     ) -> io::Result<Self> {
         if code.is_empty()
-            || !code.bytes().all(|b| b.is_ascii_digit())
+            || !code.bytes().all(|b| b.is_ascii_alphanumeric())
             || code.len() > 32
             || expected_serial.is_empty()
         {
