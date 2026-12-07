@@ -1,50 +1,18 @@
-//! A source-independent Matter contact bridge for the bench.
-//! The caller owns the state directory exclusively for the entire session.
+//! A source-independent Matter contact bridge for the bench, presented through
+//! the shared matter-bridge crate. The caller owns the state directory
+//! exclusively for the entire session.
 #![recursion_limit = "256"]
-mod stable_waker;
 use anyhow::{Result, ensure};
-
-use basic::ClusterHandler as _;
-use contact::ClusterHandler as _;
-use identify::ClusterHandler as _;
-use occupancy::ClusterHandler as _;
-use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
-use rs_matter::dm::{
-    WriteContext,
-    clusters::{
-        decl::occupancy_sensing as occupancy,
-        identify::{self, IdentifyHandler},
-    },
+use matter_bridge::{
+    AttributePath, EndpointFeatures, Instance, Kind, Platform, Sample, Samples, Technology,
 };
 use rs_matter::{
-    BasicCommData, DevCommData, clusters,
-    crypto::{Crypto, default_crypto},
-    devices,
-    dm::{
-        Async, Cluster, Dataver, EmptyHandler, Endpoint, HandlerContext, InvokeContext, Node,
-        ReadContext,
-        clusters::{
-            decl::{boolean_state as contact, bridged_device_basic_information as basic},
-            desc::{self, ClusterHandler as _},
-        },
-        devices::{
-            DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_CONTACT_SENSOR,
-            DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_WATER_LEAK_DETECTOR,
-        },
-        networks::eth::EthNetwork,
-    },
-    error::{Error, ErrorCode},
-    pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef},
-    persist::KvBlobStore,
-    stack::{MatterStack, eth::EthernetDriver},
-    tlv::{TLVBuilderParent, Utf8StrBuilder},
-    utils::init::InitMaybeUninit,
-    with,
+    basic_info::BasicInfoConfig, dm::devices::test::TEST_DEV_DET, persist::KvBlobStore,
+    stack::eth::EthernetDriver,
 };
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-use tokio::sync::watch;
-type Stack<'a> = MatterStack<'a, { 512 * 1024 }, EthNetwork<'static>>;
 use sensor_state::ContactState;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::watch;
 #[cfg(not(target_os = "espidf"))]
 use {sensor_state::Contacts, std::path::Path};
 
@@ -64,207 +32,81 @@ pub enum Detector {
     Pir,
 }
 pub type Readings = BTreeMap<u16, (Detector, Option<bool>)>;
-struct View {
-    values: RefCell<Readings>,
-    // Mandatory attributes stay readable while Reachable is false.
-    last_known: RefCell<BTreeMap<u16, bool>>,
-    identity: BTreeMap<u16, String>,
-    basic_version: Dataver,
-    contact_version: Dataver,
-}
-impl View {
-    fn value(&self, endpoint: u16) -> Option<bool> {
-        self.values
-            .borrow()
-            .get(&endpoint.checked_sub(1)?)
-            .and_then(|entry| entry.1)
+
+impl Detector {
+    fn kind(self) -> Kind {
+        match self {
+            Detector::Contact => Kind::Contact,
+            Detector::Leak => Kind::WaterLeak,
+            Detector::Pir => Kind::Occupancy(Technology::Pir),
+        }
     }
-    fn last_known(&self, endpoint: u16) -> bool {
-        let Some(id) = endpoint.checked_sub(1) else {
-            return false;
-        };
-        self.value(endpoint)
-            .or_else(|| self.last_known.borrow().get(&id).copied())
-            .unwrap_or(false)
-    }
-}
-struct Basic(Rc<View>);
-impl basic::ClusterHandler for Basic {
-    const CLUSTER: Cluster<'static> = basic::FULL_CLUSTER
-        .with_features(0)
-        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable))
-        .with_cmds(with!());
-    fn dataver(&self) -> u32 {
-        self.0.basic_version.get()
-    }
-    fn dataver_changed(&self) {
-        self.0.basic_version.changed();
-    }
-    fn reachable(&self, c: impl ReadContext) -> Result<bool, Error> {
-        Ok(self.0.value(c.attr().endpoint_id).is_some())
-    }
-    fn unique_id<P: TLVBuilderParent>(
-        &self,
-        c: impl ReadContext,
-        b: Utf8StrBuilder<P>,
-    ) -> Result<P, Error> {
-        let value = self
-            .0
-            .identity
-            .get(&c.attr().endpoint_id)
-            .ok_or(ErrorCode::InvalidState)?;
-        Ok(b.set(value)?)
-    }
-    fn handle_keep_active(
-        &self,
-        _: impl InvokeContext,
-        _: basic::KeepActiveRequest<'_>,
-    ) -> Result<(), Error> {
-        Err(ErrorCode::CommandNotFound.into())
-    }
-}
-struct Contact {
-    view: Rc<View>,
-    input: watch::Receiver<Readings>,
-}
-impl contact::ClusterHandler for Contact {
-    const CLUSTER: Cluster<'static> = contact::FULL_CLUSTER
-        .with_features(0)
-        .with_attrs(with!(required))
-        .with_cmds(with!());
-    fn dataver(&self) -> u32 {
-        self.view.contact_version.get()
-    }
-    fn dataver_changed(&self) {
-        self.view.contact_version.changed();
-    }
-    fn state_value(&self, c: impl ReadContext) -> Result<bool, Error> {
-        Ok(self.view.last_known(c.attr().endpoint_id))
-    }
-    async fn run(&self, ctx: impl HandlerContext) -> Result<(), Error> {
-        let mut rx = self.input.clone();
-        loop {
-            {
-                let latest = rx.borrow_and_update();
-                let mut prior = self.view.values.borrow_mut();
-                for (&id, old) in prior.iter_mut() {
-                    let ep = endpoint(id);
-                    let next = latest.get(&id).and_then(|e| e.1);
-                    if next == old.1 {
-                        continue;
-                    }
-                    if next.is_some() != old.1.is_some() {
-                        self.view.basic_version.changed();
-                        ctx.notify_attr_changed(
-                            ep,
-                            Basic::CLUSTER.id,
-                            basic::AttributeId::Reachable as _,
-                        );
-                    }
-                    old.1 = next;
-                    if let Some(value) = next {
-                        self.view.last_known.borrow_mut().insert(id, value);
-                    } else {
-                        // Reachable changed; the last reading stays as the attribute value.
-                        continue;
-                    }
-                    self.view.contact_version.changed();
-                    if old.0 == Detector::Pir {
-                        ctx.notify_attr_changed(
-                            ep,
-                            Occupancy::CLUSTER.id,
-                            occupancy::AttributeId::Occupancy as _,
-                        );
-                    } else {
-                        ctx.notify_attr_changed(
-                            ep,
-                            Self::CLUSTER.id,
-                            contact::AttributeId::StateValue as _,
-                        );
-                    }
-                }
-            }
-            rx.changed().await.map_err(|_| ErrorCode::InvalidState)?;
+    /// The one attribute that carries this detector's reading.
+    fn path(self, ep: u16) -> AttributePath {
+        match self {
+            // Occupancy
+            Detector::Pir => (ep, 0x0406, 0x0000),
+            // BooleanState StateValue
+            Detector::Contact | Detector::Leak => (ep, 0x0045, 0x0000),
         }
     }
 }
-struct Occupancy(Rc<View>);
-impl occupancy::ClusterHandler for Occupancy {
-    const CLUSTER:Cluster<'static>=occupancy::FULL_CLUSTER.with_features(occupancy::Feature::PASSIVE_INFRARED.bits()).with_attrs(with!(required;occupancy::AttributeId::OccupancySensorType|occupancy::AttributeId::OccupancySensorTypeBitmap)).with_cmds(with!());
-    fn dataver(&self) -> u32 {
-        self.0.contact_version.get()
+
+/// Liveness follows the panel, not a timeout; this only bounds internal arithmetic.
+const FRESHNESS: Duration = Duration::from_secs(3600);
+
+/// Projects zone readings onto the shared bridge's samples. The zone set and
+/// each zone's detector are fixed by the first readings, as paired endpoint
+/// IDs must stay stable; later zones are ignored until the next serve.
+struct Projection {
+    zones: BTreeMap<u16, (Detector, Option<bool>)>,
+}
+impl Projection {
+    #[inline(never)]
+    fn new(initial: &Readings) -> (Self, Samples) {
+        let mut samples = Samples::new();
+        for &id in initial.keys() {
+            samples.set_source_driven(endpoint(id));
+        }
+        let mut projection = Self {
+            zones: initial
+                .iter()
+                .map(|(&id, &(kind, _))| (id, (kind, None)))
+                .collect(),
+        };
+        projection.update(initial, &mut samples);
+        (projection, samples)
     }
-    fn dataver_changed(&self) {
-        self.0.contact_version.changed();
-    }
-    fn occupancy(&self, ctx: impl ReadContext) -> Result<occupancy::OccupancyBitmap, Error> {
-        Ok(
-            if self.0.last_known(ctx.attr().endpoint_id) {
-                occupancy::OccupancyBitmap::OCCUPIED
-            } else {
-                occupancy::OccupancyBitmap::empty()
-            },
-        )
-    }
-    fn occupancy_sensor_type(
-        &self,
-        _: impl ReadContext,
-    ) -> Result<occupancy::OccupancySensorTypeEnum, Error> {
-        Ok(occupancy::OccupancySensorTypeEnum::PIR)
-    }
-    fn occupancy_sensor_type_bitmap(
-        &self,
-        _: impl ReadContext,
-    ) -> Result<occupancy::OccupancySensorTypeBitmap, Error> {
-        Ok(occupancy::OccupancySensorTypeBitmap::PIR)
+    /// Apply new readings; true when anything a controller sees changed. A zone
+    /// that becomes unknown is unreachable and keeps its last reading; one never
+    /// known reads false (open, no leak, unoccupied).
+    fn update(&mut self, latest: &Readings, samples: &mut Samples) -> bool {
+        let mut changed = false;
+        for (&id, (kind, old)) in &mut self.zones {
+            let next = latest.get(&id).and_then(|e| e.1);
+            if next == *old {
+                continue;
+            }
+            *old = next;
+            changed = true;
+            let ep = endpoint(id);
+            match next {
+                Some(value) => {
+                    samples.insert(
+                        kind.path(ep),
+                        Sample {
+                            value: Some(i64::from(value)),
+                            received: std::time::Instant::now(),
+                        },
+                    );
+                }
+                None => samples.mark_unknown(ep),
+            }
+        }
+        changed
     }
 }
-struct Identification {
-    handlers: BTreeMap<u16, IdentifyHandler>,
-    version: Dataver,
-}
-impl Identification {
-    fn at(&self, ep: u16) -> Result<&IdentifyHandler, Error> {
-        self.handlers.get(&ep).ok_or(ErrorCode::InvalidState.into())
-    }
-}
-impl identify::ClusterHandler for Identification {
-    const CLUSTER: Cluster<'static> = IdentifyHandler::<()>::CLUSTER;
-    fn dataver(&self) -> u32 {
-        self.version.get()
-    }
-    fn dataver_changed(&self) {
-        self.version.changed();
-    }
-    fn identify_time(&self, ctx: impl ReadContext) -> Result<u16, Error> {
-        self.at(ctx.attr().endpoint_id)?.identify_time(ctx)
-    }
-    fn identify_type(&self, ctx: impl ReadContext) -> Result<identify::IdentifyTypeEnum, Error> {
-        self.at(ctx.attr().endpoint_id)?.identify_type(ctx)
-    }
-    fn set_identify_time(&self, ctx: impl WriteContext, v: u16) -> Result<(), Error> {
-        self.at(ctx.attr().endpoint_id)?.set_identify_time(ctx, v)
-    }
-    fn handle_identify(
-        &self,
-        ctx: impl InvokeContext,
-        r: identify::IdentifyRequest<'_>,
-    ) -> Result<(), Error> {
-        self.at(ctx.cmd().endpoint_id)?.handle_identify(ctx, r)
-    }
-    fn handle_trigger_effect(
-        &self,
-        ctx: impl InvokeContext,
-        r: identify::TriggerEffectRequest<'_>,
-    ) -> Result<(), Error> {
-        self.at(ctx.cmd().endpoint_id)?
-            .handle_trigger_effect(ctx, r)
-    }
-    async fn run(&self, ctx: impl HandlerContext) -> Result<(), Error> {
-        futures_util::future::try_join_all(self.handlers.values().map(|h| h.run(&ctx))).await?;
-        Ok(())
-    }
-}
+
 pub struct Commissioning<'a> {
     pub instance: &'a str,
     pub passcode: u32,
@@ -311,72 +153,20 @@ pub async fn serve_sensors_on(
     input: watch::Receiver<Readings>,
     interface: Option<&str>,
 ) -> Result<()> {
-    use rs_matter::{
-        dm::networks::SysNetifs,
-        persist::DirKvBlobStore,
-        stack::{eth::PreexistingEthernet, net::std::StdNetStack},
-        transport::network::mdns::builtin::BuiltinMdns,
-    };
+    validate(&c, &input.borrow())?;
     let storage = dir.join("fabrics");
     std::fs::create_dir_all(&storage)?;
-    let netifs = OnlyNetif {
-        inner: SysNetifs,
-        name: interface.map(str::to_owned),
-    };
     serve_on(
         c,
         input,
-        DirKvBlobStore::new(storage),
-        PreexistingEthernet::new(StdNetStack::new(), netifs, &(), BuiltinMdns::new()),
+        rs_matter::persist::DirKvBlobStore::new(storage),
+        matter_bridge_host::std_network(interface),
     )
     .await
 }
 
-#[cfg(not(target_os = "espidf"))]
-struct OnlyNetif<N> {
-    inner: N,
-    name: Option<String>,
-}
-#[cfg(not(target_os = "espidf"))]
-impl<N: rs_matter::dm::clusters::gen_diag::NetifDiag> rs_matter::dm::clusters::gen_diag::NetifDiag
-    for OnlyNetif<N>
-{
-    fn netifs(
-        &self,
-        f: &mut dyn FnMut(&rs_matter::dm::clusters::gen_diag::NetifInfo) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        self.inner.netifs(&mut |netif| match &self.name {
-            Some(name) if name != netif.name => Ok(()),
-            _ => f(netif),
-        })
-    }
-}
-#[cfg(not(target_os = "espidf"))]
-impl<N: rs_matter::dm::networks::NetChangeNotif> rs_matter::dm::networks::NetChangeNotif
-    for OnlyNetif<N>
-{
-    fn wait_changed(&self) -> impl Future<Output = ()> + rs_matter::utils::sync::MaybeSend {
-        self.inner.wait_changed()
-    }
-}
-
-/// Run the same sensor endpoints on a platform-supplied network and fabric store.
-pub async fn serve_on(
-    c: Commissioning<'_>,
-    input: watch::Receiver<Readings>,
-    kv: impl KvBlobStore,
-    network: impl EthernetDriver,
-) -> Result<()> {
-    // Without a stable waker, rs-matter's timer queue spins on Tokio's current-thread runtime.
-    stable_waker::StableWaker::new(serve_matter(c, input, kv, network)).await
-}
-
-async fn serve_matter(
-    c: Commissioning<'_>,
-    input: watch::Receiver<Readings>,
-    mut kv: impl KvBlobStore,
-    network: impl EthernetDriver,
-) -> Result<()> {
+#[inline(never)]
+fn validate(c: &Commissioning<'_>, initial: &Readings) -> Result<()> {
     ensure!(
         c.instance.len() == 24 && c.instance.bytes().all(|b| b.is_ascii_hexdigit()),
         "expected 24 hex digits for instance identity"
@@ -389,144 +179,102 @@ async fn serve_matter(
             && !matches!(c.passcode, 12345678 | 87654321),
         "invalid Matter setup parameters"
     );
-    let initial = input.borrow().clone();
     ensure!(
         !initial.is_empty() && initial.keys().all(|ep| (1..=0xfffd).contains(ep)),
         "invalid contact IDs"
     );
-    let mut endpoints = vec![
-        Stack::eth_root_endpoint(),
-        Endpoint::new(
-            1,
-            devices!(DEV_TYPE_AGGREGATOR),
-            clusters!(desc::DescHandler::CLUSTER),
-        ),
-    ];
-    for (&id, (kind, _)) in &initial {
-        let ep = endpoint(id);
-        endpoints.push(match kind {
-            Detector::Contact => Endpoint::new(
-                ep,
-                devices!(DEV_TYPE_CONTACT_SENSOR, DEV_TYPE_BRIDGED_NODE),
-                clusters!(
-                    desc::DescHandler::CLUSTER,
-                    Basic::CLUSTER,
-                    Identification::CLUSTER,
-                    Contact::CLUSTER
-                ),
-            ),
-            Detector::Leak => Endpoint::new(
-                ep,
-                devices!(DEV_TYPE_WATER_LEAK_DETECTOR, DEV_TYPE_BRIDGED_NODE),
-                clusters!(
-                    desc::DescHandler::CLUSTER,
-                    Basic::CLUSTER,
-                    Identification::CLUSTER,
-                    Contact::CLUSTER
-                ),
-            ),
-            Detector::Pir => Endpoint::new(
-                ep,
-                devices!(DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_BRIDGED_NODE),
-                clusters!(
-                    desc::DescHandler::CLUSTER,
-                    Basic::CLUSTER,
-                    Identification::CLUSTER,
-                    Occupancy::CLUSTER
-                ),
-            ),
-        });
+    Ok(())
+}
+
+/// How every zone endpoint is presented: the identity and clusters this bridge
+/// has always had, kept so paired controllers see no change.
+#[inline(never)]
+fn features(instance: &str, initial: &Readings) -> EndpointFeatures {
+    let endpoints: Vec<u16> = initial.keys().copied().map(endpoint).collect();
+    EndpointFeatures {
+        unique_ids: endpoints
+            .iter()
+            .map(|&ep| (ep, format!("{instance}-{ep:04x}")))
+            .collect(),
+        minimal_basic: endpoints.iter().copied().collect(),
+        local_identify: endpoints.iter().copied().collect(),
+        false_when_unknown: endpoints.iter().copied().collect(),
+        ..Default::default()
     }
-    let data = BasicCommData {
-        password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
-            &c.passcode.to_le_bytes(),
-        )),
-        discriminator: c.discriminator,
-    };
-    let info = rs_matter::basic_info::BasicInfoConfig {
+}
+
+/// Run the same sensor endpoints on a platform-supplied network and fabric store.
+pub async fn serve_on(
+    c: Commissioning<'_>,
+    input: watch::Receiver<Readings>,
+    kv: impl KvBlobStore,
+    network: impl EthernetDriver,
+) -> Result<()> {
+    // A trait object keeps this bridge's poll frames out of the caller's: the
+    // appliance runs everything on one task with a 32 KB stack.
+    boxed(move || serve_zones(c, input, kv, network)).await
+}
+
+/// Builds the future in this short-lived frame and moves it to the heap, so
+/// no long-lived poll frame reserves space for it.
+#[inline(never)]
+fn boxed<'a, F: Future + 'a>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(make())
+}
+
+async fn serve_zones(
+    c: Commissioning<'_>,
+    mut input: watch::Receiver<Readings>,
+    kv: impl KvBlobStore,
+    network: impl EthernetDriver,
+) -> Result<()> {
+    let initial = input.borrow_and_update().clone();
+    validate(&c, &initial)?;
+    let kinds = initial
+        .iter()
+        .map(|(&id, &(kind, _))| (endpoint(id), kind.kind()))
+        .collect();
+    let features = features(c.instance, &initial);
+    let (mut projection, samples) = Projection::new(&initial);
+    let (samples_tx, samples_rx) = watch::channel(samples);
+    // Zones have no switches and accept no device commands.
+    let (_gestures, gestures) = tokio::sync::mpsc::channel(1);
+    let (requests, _unused) = tokio::sync::mpsc::channel(1);
+    let info = BasicInfoConfig {
         product_name: "Local Contact Bridge",
         device_name: "Local Contact Bridge",
         serial_no: c.instance,
         ..TEST_DEV_DET
     };
-    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
-    // MatterStack's init API supports in-place construction of the large buffers.
-    let mut space = Box::<Stack>::new_uninit();
-    space.init_with(Stack::init_with_port(
-        &info,
-        DevCommData::Passcode(data),
-        &TEST_DEV_ATT,
-        c.port,
-    ));
-    // SAFETY: init_with completed successfully and initialized the entire boxed stack.
-    let stack = unsafe { space.assume_init() };
-    stack.startup(&crypto, &mut kv).await?;
-    let mut rng = crypto.rand()?;
-    let identify = Identification {
-        handlers: initial
-            .keys()
-            .map(|&id| {
-                (
-                    endpoint(id),
-                    IdentifyHandler::new(Dataver::new_rand(&mut rng)),
-                )
-            })
-            .collect(),
-        version: Dataver::new_rand(&mut rng),
+    let settings = Instance {
+        instance_id: c.instance,
+        passcode: c.passcode,
+        discriminator: c.discriminator,
+        matter_port: c.port,
+        freshness: FRESHNESS,
+        bridge_name: "Local Contact Bridge",
     };
-    let view = Rc::new(View {
-        identity: initial
-            .keys()
-            .copied()
-            .map(endpoint)
-            .map(|ep| (ep, format!("{}-{ep:04x}", c.instance)))
-            .collect(),
-        last_known: RefCell::new(
-            initial
-                .iter()
-                .filter_map(|(&id, (_, value))| value.map(|v| (id, v)))
-                .collect(),
-        ),
-        values: RefCell::new(initial),
-        basic_version: Dataver::new_rand(&mut rng),
-        contact_version: Dataver::new_rand(&mut rng),
-    });
-    let dm = (
-        Node::new(&endpoints),
-        EmptyHandler
-            .chain(
-                |e, _| e == 0,
-                Async(Stack::root_handler(stack.matter(), &(), rng)),
-            )
-            .chain(
-                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rng)).adapt()),
-            )
-            .chain(
-                |e, c| e >= 2 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new(Dataver::new_rand(&mut rng)).adapt()),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Basic::CLUSTER.id,
-                Async(basic::HandlerAdaptor(Basic(view.clone()))),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Identification::CLUSTER.id,
-                Async(identify::HandlerAdaptor(identify)),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Occupancy::CLUSTER.id,
-                Async(occupancy::HandlerAdaptor(Occupancy(view.clone()))),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Contact::CLUSTER.id,
-                Async(contact::HandlerAdaptor(Contact { view, input })),
-            ),
-    );
-    stack
-        .run_eth(network, &crypto, dm, stack.kv(kv), ())
-        .await?;
-    Ok(())
+    let platform = Platform {
+        store: kv,
+        storage_failed: None,
+        network,
+        basic_info: Some(&info),
+    };
+    let forward = async {
+        loop {
+            input.changed().await?;
+            let latest = input.borrow_and_update();
+            samples_tx.send_if_modified(|samples| projection.update(&latest, samples));
+        }
+    };
+    tokio::select! {
+        r = forward => r,
+        r = matter_bridge::serve_on(
+            settings, platform, &kinds, &features, samples_rx, gestures, requests,
+        ) => r,
+    }
 }
 
 #[cfg(test)]
@@ -535,15 +283,10 @@ mod tests {
     //! today's semantics before the Matter layer moves; changing one is a
     //! deliberate, reviewed decision, not a side effect of the move.
     use super::*;
+    use std::time::Instant;
 
-    fn view(values: Readings, last_known: &[(u16, bool)]) -> View {
-        View {
-            values: RefCell::new(values),
-            last_known: RefCell::new(last_known.iter().copied().collect()),
-            identity: BTreeMap::new(),
-            basic_version: Dataver::new(0),
-            contact_version: Dataver::new(0),
-        }
+    fn reading(samples: &Samples, path: AttributePath) -> Option<i64> {
+        samples.get(&path).and_then(|s| s.value)
     }
 
     #[test]
@@ -561,28 +304,65 @@ mod tests {
 
     #[test]
     fn unknown_zone_reads_last_value_then_false() {
-        // Zone 1 never reported: reads false (open / no leak / unoccupied).
-        // Zone 5 reported true and is now unknown: keeps true.
-        let v = view(
-            Readings::from([(1, (Detector::Contact, None)), (5, (Detector::Leak, None))]),
-            &[(5, true)],
+        // Zone 1 never reported: no reading at all, which the bridge presents
+        // as false (open / no leak / unoccupied) and unreachable.
+        // Zone 5 reported true and is now unknown: keeps true, unreachable.
+        let now = Instant::now();
+        let (mut p, mut s) = Projection::new(&Readings::from([
+            (1, (Detector::Contact, None)),
+            (5, (Detector::Leak, Some(true))),
+        ]));
+        assert_eq!(reading(&s, (2, 0x45, 0)), None);
+        assert!(!s.reachable(2, now, FRESHNESS));
+        assert!(s.reachable(6, now, FRESHNESS));
+        assert!(p.update(
+            &Readings::from([(1, (Detector::Contact, None)), (5, (Detector::Leak, None))]),
+            &mut s
+        ));
+        assert_eq!(reading(&s, (6, 0x45, 0)), Some(1));
+        assert!(!s.reachable(6, now, FRESHNESS));
+        // Endpoints outside the zone range are not bridged.
+        assert!(!s.reachable(0, now, FRESHNESS) && !s.reachable(1, now, FRESHNESS));
+        let features = features(
+            "0123456789abcdef01234567",
+            &Readings::from([(1, (Detector::Contact, None))]),
         );
-        assert!(!v.last_known(endpoint(1)));
-        assert!(v.last_known(endpoint(5)));
-        assert_eq!(v.value(endpoint(5)), None);
-        // Endpoints outside the zone range never panic.
-        assert!(!v.last_known(0));
-        assert!(!v.last_known(1));
+        assert!(features.false_when_unknown.contains(&2));
     }
 
     #[test]
     fn current_reading_wins_over_last_known() {
-        let v = view(
-            Readings::from([(3, (Detector::Pir, Some(false)))]),
-            &[(3, true)],
+        let (mut p, mut s) = Projection::new(&Readings::from([(3, (Detector::Pir, Some(true)))]));
+        assert!(p.update(&Readings::from([(3, (Detector::Pir, None))]), &mut s));
+        assert!(p.update(&Readings::from([(3, (Detector::Pir, Some(false)))]), &mut s));
+        assert_eq!(reading(&s, (4, 0x406, 0)), Some(0));
+        assert!(s.reachable(4, Instant::now(), FRESHNESS));
+        assert!(
+            !p.update(&Readings::from([(3, (Detector::Pir, Some(false)))]), &mut s),
+            "no change, no report"
         );
-        assert!(!v.last_known(endpoint(3)));
-        assert_eq!(v.value(endpoint(3)), Some(false));
+    }
+
+    #[test]
+    fn zones_keep_their_identity_and_presentation() {
+        let initial = Readings::from([
+            (1, (Detector::Contact, None)),
+            (0x10, (Detector::Pir, None)),
+        ]);
+        let f = features("0123456789abcdef01234567", &initial);
+        assert_eq!(f.unique_ids[&2], "0123456789abcdef01234567-0002");
+        assert_eq!(f.unique_ids[&0x11], "0123456789abcdef01234567-0011");
+        for set in [&f.minimal_basic, &f.local_identify, &f.false_when_unknown] {
+            assert_eq!(set.iter().copied().collect::<Vec<_>>(), [2, 0x11]);
+        }
+        assert_eq!(Detector::Leak.kind(), Kind::WaterLeak);
+        assert_eq!(Detector::Pir.kind(), Kind::Occupancy(Technology::Pir));
+        // Zones added after serving starts wait for the next serve.
+        let (mut p, mut s) = Projection::new(&initial);
+        assert!(!p.update(
+            &Readings::from([(2, (Detector::Contact, Some(true)))]),
+            &mut s
+        ));
     }
 
     #[cfg(not(target_os = "espidf"))]
@@ -643,6 +423,7 @@ mod tests {
     #[test]
     fn interface_pinning_hides_other_interfaces() {
         use rs_matter::dm::clusters::gen_diag::{InterfaceTypeEnum, NetifDiag, NetifInfo};
+        use rs_matter::error::Error;
         struct Two;
         impl NetifDiag for Two {
             fn netifs(
@@ -667,15 +448,12 @@ mod tests {
         }
         let seen = |name: Option<&str>| {
             let mut names = Vec::new();
-            OnlyNetif {
-                inner: Two,
-                name: name.map(str::to_owned),
-            }
-            .netifs(&mut |n| {
-                names.push(n.name.to_owned());
-                Ok(())
-            })
-            .unwrap();
+            matter_bridge_host::OnlyNetif::new(Two, name)
+                .netifs(&mut |n| {
+                    names.push(n.name.to_owned());
+                    Ok(())
+                })
+                .unwrap();
             names
         };
         assert_eq!(seen(None), ["lan", "panel"]);

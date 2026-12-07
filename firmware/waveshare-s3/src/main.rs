@@ -1,3 +1,5 @@
+// The shared Matter data model is a deep handler type.
+#![recursion_limit = "256"]
 mod management;
 mod matter;
 mod platform;

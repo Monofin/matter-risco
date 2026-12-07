@@ -3,6 +3,7 @@
 //! a core; this keeps that regression from coming back unnoticed. It is the
 //! only test in this binary so the process CPU time is the bridge's own.
 #![cfg(not(target_os = "espidf"))]
+#![recursion_limit = "256"]
 use matter_contacts::{Commissioning, Detector, Readings, serve_sensors};
 use std::time::{Duration, Instant};
 

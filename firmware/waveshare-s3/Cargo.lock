@@ -1864,14 +1864,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "matter-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "embassy-futures",
+ "embassy-time",
+ "embassy-time-queue-utils",
+ "rand",
+ "rs-matter",
+ "rs-matter-node-core",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "matter-bridge-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "matter-bridge",
+ "rs-matter",
+ "tokio",
+]
+
+[[package]]
 name = "matter-contacts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "embassy-time",
- "embassy-time-queue-utils",
- "futures-util",
- "rand",
+ "matter-bridge",
+ "matter-bridge-host",
  "rs-matter",
  "sensor-state",
  "tokio",
@@ -2774,7 +2798,6 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.0"
-source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
