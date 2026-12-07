@@ -6,3 +6,17 @@ private-out/
 hap-pairings.json
 panel-code
 .env
+# Private state and setup material: never commit these
+homekit-code
+apple-homekit-code
+apple-pairings.json
+catalogue.json
+control.sock
+bridge.json
+fabrics/
+core.config_entries
+risco-*.txt
+risco-matter.json
+# Flash images and backups (a backup made after setup contains the panel code)
+*.bin
+.embuild/

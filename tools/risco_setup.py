@@ -275,8 +275,11 @@ def run(args):
                             ),
                             "w",
                         ) as f:
-                            json.dump(setup, f)
-                        return "Private Matter commissioning details saved"
+                            from matter_pairing_code import manual_code, pretty
+
+                            code = manual_code(setup["passcode"], setup["discriminator"])
+                            json.dump(dict(setup, manual_code=pretty(code)), f)
+                        return "Private Matter commissioning details saved (manual_code is what you type in)"
                     if args.pairing_card:
                         with os.fdopen(
                             os.open(
