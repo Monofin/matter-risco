@@ -288,7 +288,7 @@ async fn serve_connection(
                     Ok(Ok(None)) => break,
                     Ok(Err(RequestReadError::Authentication)) => {
                         #[cfg(feature = "session-trace")]
-                        println!("HomeKit port={} record authentication failed", config.bind_addr.port());
+                        eprintln!("HomeKit port={} record authentication failed", config.bind_addr.port());
                         break;
                     }
                     Ok(Err(error)) => {
@@ -317,7 +317,7 @@ async fn serve_connection(
                 ).await;
                 #[cfg(feature = "session-trace")]
                 if record_layer.is_some() {
-                    println!("HomeKit port={} HTTP response {}", config.bind_addr.port(), dispatched.response.status);
+                    eprintln!("HomeKit port={} HTTP response {}", config.bind_addr.port(), dispatched.response.status);
                 }
                 write_response(
                     &mut stream,
@@ -331,7 +331,7 @@ async fn serve_connection(
                     if let Some(keys) = session.take_session_keys() {
                         record_layer = Some(RecordLayer::accessory(keys));
                         #[cfg(feature = "session-trace")]
-                        println!("HomeKit port={} verified session", config.bind_addr.port());
+                        eprintln!("HomeKit port={} verified session", config.bind_addr.port());
                     }
                 }
                 if close || dispatched.close_after_response {
@@ -630,7 +630,7 @@ async fn dispatch_request(
             ("PUT", Some("/prepare")) => "prepare",
             _ => "other",
         };
-        println!("HomeKit authenticated operation={operation}");
+        eprintln!("HomeKit authenticated operation={operation}");
     }
     match (
         request.method.as_str(),
@@ -971,7 +971,7 @@ async fn write_characteristics(
         .await;
         #[cfg(feature = "session-trace")]
         if item.get("value").is_some() {
-            println!("HomeKit value write aid={aid} iid={iid} admin={admin} status={}",
+            eprintln!("HomeKit value write aid={aid} iid={iid} admin={admin} status={}",
                 result.as_ref().err().copied().unwrap_or(0));
         }
         failed |= result.is_err();

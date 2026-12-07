@@ -278,6 +278,48 @@ fn database(config: &HomeKitConfig, zones: &Zones, instance: &str) -> Value {
     }
     json!({"accessories":devices})
 }
+/// Open a pairing store kept as `file`, creating it from the private `code_file` on first use.
+#[cfg(not(target_os = "espidf"))]
+pub fn open_pairings(dir: &std::path::Path, file: &str, code_file: &str) -> Result<PairingStore> {
+    use anyhow::Context;
+    use hap_ip::pairing::SetupCode;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let path = dir.join(file);
+    if path.try_exists()? {
+        return Ok(PairingStore::open(&path)?);
+    }
+    let code = dir.join(code_file);
+    let meta = fs::symlink_metadata(&code)
+        .with_context(|| format!("supply a private {code_file} file for initial pairing"))?;
+    ensure!(
+        meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+        "expected private HomeKit code file"
+    );
+    Ok(PairingStore::create(
+        &path,
+        SetupCode::parse(fs::read_to_string(code)?.trim())?,
+        None,
+    )?)
+}
+
+/// One Bonjour responder for every endpoint, answering only on the bind address's interface.
+#[cfg(not(target_os = "espidf"))]
+pub fn advertiser(config: &HomeKitConfig, instance: &str) -> Result<Arc<dyn MdnsAdvertiser>> {
+    use hap_ip::mdns::{MdnsSdAdvertiser, NullAdvertiser};
+    ensure!(
+        !config.bind.ip().is_unspecified(),
+        "set an explicit address to advertise for HomeKit"
+    );
+    Ok(if config.bind.ip().is_loopback() {
+        Arc::new(NullAdvertiser)
+    } else {
+        Arc::new(MdnsSdAdvertiser::new(
+            format!("risco-{instance}"),
+            config.bind.ip(),
+        )?)
+    })
+}
+
 #[cfg(not(target_os = "espidf"))]
 pub async fn start(
     dir: &std::path::Path,
@@ -285,42 +327,8 @@ pub async fn start(
     zones: &Zones,
     instance: &str,
 ) -> Result<HomeKit> {
-    use anyhow::Context;
-    use hap_ip::{
-        mdns::{MdnsSdAdvertiser, NullAdvertiser},
-        pairing::SetupCode,
-    };
-    use std::fs;
-    ensure!(
-        !config.bind.ip().is_unspecified(),
-        "set an explicit address to advertise for HomeKit"
-    );
-    let path = dir.join("hap-pairings.json");
-    let store = if path.try_exists()? {
-        PairingStore::open(&path)?
-    } else {
-        let code = dir.join("homekit-code");
-        let meta = fs::symlink_metadata(&code)
-            .context("supply a private homekit-code file for initial pairing")?;
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-            "expected private HomeKit code file"
-        );
-        PairingStore::create(
-            &path,
-            SetupCode::parse(fs::read_to_string(code)?.trim())?,
-            None,
-        )?
-    };
-    let advertiser: Arc<dyn MdnsAdvertiser> = if config.bind.ip().is_loopback() {
-        Arc::new(NullAdvertiser)
-    } else {
-        Arc::new(MdnsSdAdvertiser::new(
-            format!("risco-{instance}"),
-            config.bind.ip(),
-        )?)
-    };
+    let advertiser = advertiser(config, instance)?;
+    let store = open_pairings(dir, "hap-pairings.json", "homekit-code")?;
     start_with_store(config, zones, instance, store, advertiser).await
 }
 
@@ -332,9 +340,7 @@ pub async fn start_with_store(
     advertiser: Arc<dyn MdnsAdvertiser>,
 ) -> Result<HomeKit> {
     ensure!(
-        config.partition_id > 0
-            && config.configuration_number > 0
-            && config.bind.port() > 0,
+        config.partition_id > 0 && config.configuration_number > 0 && config.bind.port() > 0,
         "set a partition, configuration number and HomeKit listen port"
     );
     ensure!(
@@ -372,9 +378,5 @@ pub async fn start_with_store(
         advertiser,
     )
     .await?;
-    Ok(HomeKit {
-        db,
-        gate,
-        server,
-    })
+    Ok(HomeKit { db, gate, server })
 }

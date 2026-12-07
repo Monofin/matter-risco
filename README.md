@@ -20,7 +20,7 @@ A binary heat input supplies neither a temperature reading nor a smoke indicatio
 
 The Linux build runs the HomeKit and Matter frontends together. The wired microcontroller has its own build, USB configuration interface and deployment instructions. [Waveshare ESP32-S3-ETH appliance](firmware/waveshare-s3/README.md)
 
-The appliance discovers installed zones from the authenticated panel. The Linux service uses its configured zone list for publication and supports a one-shot `--inventory` inspection. [Zone discovery and detector assignments](firmware/waveshare-s3/README.md#configure-by-usb)
+The appliance discovers installed zones from the authenticated panel. The Linux service does the same with `"discover": true` (see [Discovery mode](#discovery-mode)); without it, it publishes only its configured zone list. Both support a one-shot `--inventory` inspection. [Zone discovery and detector assignments](firmware/waveshare-s3/README.md#configure-by-usb)
 
 ## Configuration
 
@@ -51,9 +51,23 @@ For native HomeKit, supply a private `homekit-code` file (0600) with a unique se
 
 Partition control defaults to disabled. When enabled, an authenticated HomeKit administrator may request a supported mode. The bridge sends the command once and reads back the panel. Acknowledgement alone cannot confirm a mode change. A rejected or unconfirmed request fails, and later panel reports still update the displayed state. Group arming without a known whole-partition equivalent leaves the mode unavailable. The separate triggered indication follows the partition alarm flag.
 
+## Discovery mode
+
+Set `"discover": true` to run the same supervisor as the appliance. The panel's inventory decides which zones exist, `sensor_zones` and `contact_zones` become installer assignments for zones the panel type cannot classify, and water-leak and CO zones are published by type. A `homekit` section is required; its `partition_id`, `allow_partition_control` and `configuration_number` play the roles of the appliance profile's partition, control and revision. The catalogue (inventory, reviews, partial-set mapping and bypass switches) persists in `catalogue.json` (0600). A layout change restarts the HomeKit endpoints with a new configuration number while the panel session carries on.
+
+Add `"apple_home": {"allow_control": false}` for a second endpoint on the next TCP port, paired directly with Apple Home. It needs its own private `apple-homekit-code` file and keeps its pairings in `apple-pairings.json`. On a host with more than one network port, set `homekit.bind` to the LAN address and `"matter_interface"` to the LAN interface name.
+
+Zone management uses the appliance's line protocol on the Unix socket `control.sock` in the state directory, reachable only by the service user. Each request is one line, `RZ1 [token, {"op": ...}]`, answered with `RZ1 [token, reply]`. Operations are `list` (`after`), `review` (`generation`, `id`, `kind` or null to hide), `expose_bypass`, `set_partial`, `partition`, `profile_status` and `prepare_reset` (log out of the panel for maintenance, resuming after 30 s). For example:
+
+```sh
+echo 'RZ1 [1,{"op":"list","after":0}]' | socat - UNIX-CONNECT:/var/lib/matter-risco/control.sock
+```
+
+SIGTERM logs out of the panel before exit, so the appliance or another client can log in straight away. Run only one panel client at a time.
+
 ## Bench qualification
 
-Run `cargo test --release --locked --workspace`. The end-to-end trial uses a simulated panel and independent HomeKit and Matter controllers. It exercises both frontends concurrently, including smoke on and clear, contact polarity, PIR occupancy and leak state, alarm-mode readback, refusal, disconnect and restart. See the [bench instructions](tests/bench/README.md).
+Run `cargo test --release --locked --workspace`. The end-to-end trial uses a simulated panel and independent HomeKit and Matter controllers. It exercises both frontends concurrently, including smoke on and clear, contact polarity, PIR occupancy and leak state, alarm-mode readback, refusal, disconnect and restart. See the [bench instructions](tests/bench/README.md). `tests/bench/discovery.py` exercises discovery mode against the simulated panel.
 
 The Matter implementation uses development attestation credentials. The physical panel, Apple Home app and Home Assistant Matter integration need a separate acceptance run. Before replacing an HA HomeKit export, record its room and automation references. Apple will see the new native bridge as a separate accessory. Qualify the new instance read-only first, allowing for the panel's local session limit. Stop the replacement before restoring the previous panel client.
 

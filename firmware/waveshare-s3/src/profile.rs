@@ -1,43 +1,8 @@
 use anyhow::{ensure, Context, Result};
 use esp_idf_svc::partition::EspPartition;
-use matter_risco::zones::ZoneConfig;
-use serde::Deserialize;
-use std::collections::BTreeMap;
+pub use matter_risco::appliance::Profile;
 use zeroize::Zeroizing;
 
-#[derive(Deserialize)]
-pub struct Panel {
-    pub host: String,
-    pub port: u16,
-    pub pin: String,
-    pub serial: String,
-}
-#[derive(Deserialize)]
-pub struct MatterSetup {
-    pub passcode: u32,
-    pub discriminator: u16,
-}
-#[derive(Deserialize)]
-pub struct AppleHome {
-    pub enabled: bool,
-    pub setup_code: String,
-    pub allow_control: bool,
-}
-#[derive(Deserialize)]
-pub struct Profile {
-    #[serde(skip)]
-    pub generation: u32,
-    pub apple_home: Option<AppleHome>,
-    pub matter: Option<MatterSetup>,
-    pub panel: Panel,
-    pub zones: BTreeMap<u16, ZoneConfig>,
-    pub partition: u16,
-    pub active: bool,
-    pub allow_control: bool,
-    pub instance: String,
-    pub homekit_code: String,
-    pub configuration_number: u16,
-}
 const BANK: usize = 8192;
 fn decode(bank: &[u8]) -> Option<(u32, Profile)> {
     if bank.get(..8)? != b"RISCOP01" {

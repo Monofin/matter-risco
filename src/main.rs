@@ -1,5 +1,8 @@
+mod discover;
+
 use anyhow::{Context, Result, ensure};
 use matter_contacts::Commissioning;
+use matter_risco::appliance::{AppleHome, MatterSetup, Panel, Profile};
 use matter_risco::zones::{ZoneConfig, Zones};
 use risco_local::Settings;
 use serde::Deserialize;
@@ -32,9 +35,23 @@ struct Config {
     /// host whose second port reaches the panel. Unset selects rs-matter's best guess.
     #[serde(default)]
     matter_interface: Option<String>,
+    /// Publish the zones the panel reports, as the appliance does, instead of only the
+    /// configured lists. The configured zones become installer assignments.
+    #[serde(default)]
+    discover: bool,
+    /// A second HomeKit endpoint for direct Apple Home pairing (discovery mode only).
+    #[serde(default)]
+    apple_home: Option<AppleEndpoint>,
 }
 
-fn private(path: &Path) -> Result<()> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppleEndpoint {
+    #[serde(default)]
+    allow_control: bool,
+}
+
+pub(crate) fn private(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         !metadata.is_symlink() && metadata.permissions().mode() & 0o077 == 0,
@@ -81,7 +98,7 @@ async fn main() -> Result<()> {
         cfg.instance_id.len() == 24 && cfg.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "instance_id must contain 24 hex digits"
     );
-    let mut zones = Zones::new(cfg.contact_zones, cfg.sensor_zones)?;
+    let mut zones = Zones::new(cfg.contact_zones.clone(), cfg.sensor_zones.clone())?;
     let path = dir.join("panel-code");
     private(&path)?;
     let code = fs::read_to_string(path)?;
@@ -94,6 +111,60 @@ async fn main() -> Result<()> {
         serde_json::to_writer_pretty(io::stdout().lock(), &inventory)?;
         println!();
         return Ok(());
+    }
+    if cfg.discover && mode == "serve" {
+        let hk = cfg
+            .homekit
+            .context("discovery mode needs a homekit section")?;
+        let mut assignments = cfg.sensor_zones;
+        for id in cfg.contact_zones {
+            ensure!(
+                assignments
+                    .insert(
+                        id,
+                        matter_risco::zones::ZoneConfig {
+                            kind: matter_risco::zones::SensorKind::Contact,
+                            name: format!("Contact {id}"),
+                            battery_powered: false,
+                        }
+                    )
+                    .is_none(),
+                "zone {id} is configured twice"
+            );
+        }
+        let profile = Profile {
+            generation: 0,
+            apple_home: cfg.apple_home.map(|a| AppleHome {
+                enabled: true,
+                setup_code: String::new(),
+                allow_control: a.allow_control,
+            }),
+            matter: Some(MatterSetup {
+                passcode: cfg.passcode,
+                discriminator: cfg.discriminator,
+            }),
+            panel: Panel {
+                host: cfg.panel_address.ip().to_string(),
+                port: cfg.panel_address.port(),
+                pin: code.trim().to_owned(),
+                serial: cfg.panel_serial,
+            },
+            zones: assignments,
+            partition: hk.partition_id,
+            active: true,
+            allow_control: hk.allow_partition_control,
+            instance: cfg.instance_id,
+            homekit_code: String::new(),
+            configuration_number: hk.configuration_number,
+        };
+        return discover::run(
+            &dir,
+            profile,
+            hk,
+            cfg.matter_port,
+            cfg.matter_interface.as_deref(),
+        )
+        .await;
     }
     let settings = Settings {
         address: cfg.panel_address,

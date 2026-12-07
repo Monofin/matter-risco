@@ -184,7 +184,7 @@ impl Session {
                 // A leftover encrypted frame has no meaning before this session's RID.
                 // Discard its complete envelope; only a validated, correlated RID can proceed.
                 if !logged_early_encryption {
-                    println!("Panel waiting for RID; discarded pre-identity encrypted frame");
+                    eprintln!("Panel waiting for RID; discarded pre-identity encrypted frame");
                     logged_early_encryption = true;
                 }
                 continue;
@@ -194,7 +194,7 @@ impl Session {
                 #[cfg(feature = "session-trace")]
                 if matches!(cmd, "RID" | "LCL" | "PNLSERD" | "DCN") || cmd.starts_with("RMT=") {
                     let verb = cmd.split('=').next().unwrap_or("");
-                    println!("Panel matched {verb} id={id} elapsed_ms={}", started.elapsed().as_millis());
+                    eprintln!("Panel matched {verb} id={id} elapsed_ms={}", started.elapsed().as_millis());
                 }
                 return self.codec.accept(frame);
             }
@@ -205,7 +205,7 @@ impl Session {
                         .split(|c: char| !c.is_ascii_uppercase())
                         .next()
                         .unwrap_or("");
-                    println!("Panel {verb} waiting for reply {}, ignoring {id}", self.id);
+                    eprintln!("Panel {verb} waiting for reply {}, ignoring {id}", self.id);
                     logged_mismatch = true;
                 }
                 continue;
@@ -250,7 +250,7 @@ impl Session {
         if let Some((key, flags)) = msg.split_once('=') {
             if (key == "SSTT" || ["ZSTT","PSTT"].iter().any(|p| key.strip_prefix(p).is_some_and(|n| n.parse::<u16>().is_ok())))
                 && flags.len() <= 48 && flags.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b' ')) {
-                println!("Panel event id={id} {key}={flags} ack_write_us={}", received.elapsed().as_micros());
+                eprintln!("Panel event id={id} {key}={flags} ack_write_us={}", received.elapsed().as_micros());
             }
         }
         if !self.saw_status_push
@@ -263,7 +263,7 @@ impl Session {
             })
         {
             self.saw_status_push = true;
-            println!("Panel status notification acknowledged on existing connection");
+            eprintln!("Panel status notification acknowledged on existing connection");
         }
         Ok(())
     }
@@ -384,7 +384,7 @@ impl Session {
         if reply != "ACK" {
             return Err(io::Error::other("panel declined logout"));
         }
-        println!("Panel acknowledged logout");
+        eprintln!("Panel acknowledged logout");
         Ok(())
     }
 
@@ -403,7 +403,7 @@ impl Session {
                     Mode::Disarmed => "DISARM",
                 };
                 #[cfg(feature = "session-trace")]
-                println!("Panel partition command {verb} received from controller");
+                eprintln!("Panel partition command {verb} received from controller");
                 if self
                     .request(&format!("{verb}={partition}"), selected, emit)
                     .await?
@@ -417,7 +417,7 @@ impl Session {
                 let actual = Partition::from_flags(&flags)?;
                 emit(Observation::Partition(actual))?;
                 #[cfg(feature = "session-trace")]
-                println!("Panel partition command {verb} acknowledged; readback={:?}", actual.mode);
+                eprintln!("Panel partition command {verb} acknowledged; readback={:?}", actual.mode);
                 Ok(actual.mode == Some(mode))
             }
             Target::Bypass { zone, enabled } => {
@@ -498,7 +498,7 @@ impl Session {
                 .await?;
             let partition_status = Partition::from_flags(&flags)?;
             #[cfg(feature = "session-trace")]
-            println!("Panel partition snapshot mode={:?}", partition_status.mode);
+            eprintln!("Panel partition snapshot mode={:?}", partition_status.mode);
             emit(Observation::Partition(partition_status))?;
         }
         for &n in selected {
@@ -513,7 +513,7 @@ impl Session {
             emit(observe(n, &status)?)?;
         }
         session.snapshot_complete = true;
-        println!("Panel snapshot complete");
+        eprintln!("Panel snapshot complete");
         let mut heartbeat = Instant::now() + Duration::from_secs(5);
         loop {
             if refresh_after_programming && std::mem::take(&mut session.rescan) {

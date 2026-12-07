@@ -1,6 +1,8 @@
 //! Configured Risco zones shared by the protocol frontends.
-pub mod zones;
-pub mod homekit;
+#[cfg(feature = "matter")]
+pub mod appliance;
 pub mod catalogue;
+pub mod homekit;
+pub mod zones;
 
 mod diagnostics;

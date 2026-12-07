@@ -33,4 +33,4 @@ homekit-sensors = { path = "crates/homekit-sensors" }
 srp = { path = "vendor/srp" }
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
-tokio = { version="1", features=["signal"] }
+tokio = { version="1", features=["signal", "net", "io-util"] }
