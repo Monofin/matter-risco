@@ -138,12 +138,32 @@ fn run() -> Result<()> {
     runtime.block_on(async {
         let supervisor = supervise(&cfg, hk, &state, &mut changed, &mut resets, &platform);
         let usb = management::serve(&state, &cfg, topology.clone(), reset_tx);
-        tokio::pin!(supervisor);
-        tokio::select! {result=&mut supervisor=>result, _=usb=>{
+        let watermark = stack_watermark();
+        tokio::pin!(supervisor, watermark);
+        tokio::select! {result=&mut supervisor=>result, _=&mut watermark=>unreachable!(), _=usb=>{
             println!("USB zone management offline");
             supervisor.await
         }}
     })
+}
+
+/// Everything async runs on the main task, so its stack bounds the whole
+/// appliance. Log the high-water mark (bytes never used since boot) whenever
+/// it drops, and hourly, to compare builds during a soak.
+async fn stack_watermark() {
+    let mut lowest = u32::MAX;
+    for tick in 0u32.. {
+        // SAFETY: a null handle queries the calling task: this runtime's.
+        let free = unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) };
+        if free < lowest || tick % 360 == 0 {
+            lowest = lowest.min(free);
+            println!(
+                "Main task stack: {free} of {} bytes never used",
+                esp_idf_svc::sys::CONFIG_ESP_MAIN_TASK_STACK_SIZE
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 /// NVS pairings, the IDF mDNS responder and the W5500 netif.
