@@ -150,6 +150,11 @@ impl MdnsSdAdvertiser {
         }
         let daemon = mdns_sd::ServiceDaemon::new()
             .map_err(|error| HapError::MdnsError(error.to_string()))?;
+        // On a multi-homed host, answer only on the interface that carries the bind address.
+        daemon
+            .disable_interface(mdns_sd::IfKind::All)
+            .and_then(|()| daemon.enable_interface(mdns_sd::IfKind::Addr(address)))
+            .map_err(|error| HapError::MdnsError(error.to_string()))?;
         Ok(Self {
             daemon,
             hostname,

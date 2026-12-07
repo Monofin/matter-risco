@@ -298,6 +298,19 @@ pub async fn serve_sensors(
     c: Commissioning<'_>,
     input: watch::Receiver<Readings>,
 ) -> Result<()> {
+    serve_sensors_on(dir, c, input, None).await
+}
+
+/// Like [`serve_sensors`], restricted to one named interface on a multi-homed host.
+/// Without it rs-matter advertises on whichever interface ranks best, which can be
+/// the private panel link.
+#[cfg(not(target_os = "espidf"))]
+pub async fn serve_sensors_on(
+    dir: &Path,
+    c: Commissioning<'_>,
+    input: watch::Receiver<Readings>,
+    interface: Option<&str>,
+) -> Result<()> {
     use rs_matter::{
         dm::networks::SysNetifs,
         persist::DirKvBlobStore,
@@ -306,13 +319,45 @@ pub async fn serve_sensors(
     };
     let storage = dir.join("fabrics");
     std::fs::create_dir_all(&storage)?;
+    let netifs = OnlyNetif {
+        inner: SysNetifs,
+        name: interface.map(str::to_owned),
+    };
     serve_on(
         c,
         input,
         DirKvBlobStore::new(storage),
-        PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
+        PreexistingEthernet::new(StdNetStack::new(), netifs, &(), BuiltinMdns::new()),
     )
     .await
+}
+
+#[cfg(not(target_os = "espidf"))]
+struct OnlyNetif<N> {
+    inner: N,
+    name: Option<String>,
+}
+#[cfg(not(target_os = "espidf"))]
+impl<N: rs_matter::dm::clusters::gen_diag::NetifDiag> rs_matter::dm::clusters::gen_diag::NetifDiag
+    for OnlyNetif<N>
+{
+    fn netifs(
+        &self,
+        f: &mut dyn FnMut(&rs_matter::dm::clusters::gen_diag::NetifInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.inner.netifs(&mut |netif| match &self.name {
+            Some(name) if name != netif.name => Ok(()),
+            _ => f(netif),
+        })
+    }
+}
+#[cfg(not(target_os = "espidf"))]
+impl<N: rs_matter::dm::networks::NetChangeNotif> rs_matter::dm::networks::NetChangeNotif
+    for OnlyNetif<N>
+{
+    fn wait_changed(&self) -> impl Future<Output = ()> + rs_matter::utils::sync::MaybeSend {
+        self.inner.wait_changed()
+    }
 }
 
 /// Run the same sensor endpoints on a platform-supplied network and fabric store.

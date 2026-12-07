@@ -28,6 +28,10 @@ struct Config {
     matter_port: u16,
     discriminator: u16,
     passcode: u32,
+    /// Matter advertises and listens only on this interface, e.g. the LAN port of a
+    /// host whose second port reaches the panel. Unset selects rs-matter's best guess.
+    #[serde(default)]
+    matter_interface: Option<String>,
 }
 
 fn private(path: &Path) -> Result<()> {
@@ -209,7 +213,7 @@ async fn main() -> Result<()> {
         if !serve_matter {
             return std::future::pending::<Result<()>>().await;
         }
-        matter_contacts::serve_sensors(
+        matter_contacts::serve_sensors_on(
             &dir,
             Commissioning {
                 instance: &cfg.instance_id,
@@ -218,6 +222,7 @@ async fn main() -> Result<()> {
                 port: cfg.matter_port,
             },
             rx,
+            cfg.matter_interface.as_deref(),
         )
         .await
     };
