@@ -22,6 +22,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 required-git-spec = "rev"
 allow-git = [
+    "https://github.com/Monofin/matter-bridge-rs",
     "https://github.com/project-chip/rs-matter",
     "https://github.com/sysgrok/rs-matter-espidf",
 ]

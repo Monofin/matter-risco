@@ -36,7 +36,7 @@ srp = {path="../../vendor/srp"}
 
 # matter-bridge requires its vendored node-core; see the workspace Cargo.toml.
 [patch."https://github.com/project-chip/rs-matter"]
-rs-matter-node-core = {path="../../../mbr/vendor/rs-matter-node-core"}
+rs-matter-node-core = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc" }
 
 [profile.release]
 opt-level = "s"

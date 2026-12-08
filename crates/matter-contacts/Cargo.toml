@@ -10,14 +10,14 @@ anyhow = "1"
 tokio = {version="1",features=["sync"]}
 # The shared Matter bridge layer. Groups/Scenes stay off: they change the root
 # data model this bridge has always presented.
-matter-bridge = { path = "../../../mbr/crates/matter-bridge", default-features = false }
+matter-bridge = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc", default-features = false }
 
 [dev-dependencies]
 tokio = {version="1",features=["rt","macros","time"]}
 rand = "0.10"
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
-matter-bridge-host = { path = "../../../mbr/crates/matter-bridge-host", default-features = false }
+matter-bridge-host = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc", default-features = false }
 rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5","max-sessions-32","persistent-subscriptions"] }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
