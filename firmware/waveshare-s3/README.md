@@ -45,6 +45,8 @@ A second native HomeKit endpoint can serve Apple Home while HA keeps its existin
 
 Matter is opt-in using `--enable-matter`. It shares the panel readings and publishes supported sensor endpoints. `--matter-card PATH` saves the private commissioning parameters, including the `manual_code` you type into a Matter controller. `--disable-matter` stops the Matter service. Controller fabrics persist until removed by the controller. The bench build uses the upstream Matter development attestation identity.
 
+An optional second W5500 module on the header pins can give the panel a private cable to the bridge. `--enable-panel-port BRIDGE_IP/PREFIX --panel-ip PANEL_IP` turns it on and moves the panel's address to that link. `--enable-cloud-relay` carries the panel's Risco Cloud connection across it without routing. The port has a static address and no gateway, and HomeKit refuses connections that arrive on it. Wiring and panel settings are in [A second port on the appliance](../../docs/REFERENCE.md#a-second-port-on-the-appliance).
+
 The setup tool stores the panel credential and private setup data in local flash. Physical access allows them to be recovered on an unencrypted board. Two profile banks protect an update interrupted by power loss. HomeKit pairings and Matter fabric state use separate NVS namespaces. A full-device backup made after provisioning also contains credentials.
 
 ## Qualification

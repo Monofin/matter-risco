@@ -1,7 +1,7 @@
 //! Bounded HAP IP server with plaintext pairing and encrypted control sessions.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ pub struct HapServerConfig {
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     pub shutdown_timeout: Duration,
+    /// Local addresses that must not serve HAP, such as a private link to another
+    /// device. Connections that arrive on one are closed before any byte is read.
+    pub refuse_local: Vec<IpAddr>,
 }
 
 impl Default for HapServerConfig {
@@ -50,6 +53,7 @@ impl Default for HapServerConfig {
             max_body_bytes: 64 * 1024,
             request_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(5),
+            refuse_local: Vec::new(),
         }
     }
 }
@@ -196,6 +200,10 @@ async fn run_listener(
             accepted = listener.accept() => accepted
         };
         match accepted {
+            Ok((stream, _)) if refused(&config.refuse_local, &stream) => {
+                drop(stream);
+                drop(permit);
+            }
             Ok((stream, peer)) => {
                 let bridge = bridge.clone();
                 let pairings = pairings.clone();
@@ -228,6 +236,14 @@ async fn run_listener(
         }
     }
     discovery.retract().await
+}
+
+/// Whether a connection arrived on one of the refused local addresses.
+fn refused(refuse: &[IpAddr], stream: &TcpStream) -> bool {
+    !refuse.is_empty()
+        && stream
+            .local_addr()
+            .map_or(true, |local| refuse.contains(&local.ip().to_canonical()))
 }
 
 struct DiscoveryState {
@@ -1049,4 +1065,21 @@ async fn write_transport(
         .write_all(&output)
         .await
         .map_err(|error| HapError::Server(format!("write HAP transport: {error}")))
+}
+
+#[cfg(test)]
+mod refuse_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn refuses_only_the_listed_local_addresses() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (accepted, _client) = tokio::join!(listener.accept(), client);
+        let (stream, _) = accepted.unwrap();
+        assert!(!refused(&[], &stream));
+        assert!(!refused(&["192.0.2.1".parse().unwrap()], &stream));
+        assert!(refused(&[Ipv4Addr::LOCALHOST.into()], &stream));
+    }
 }

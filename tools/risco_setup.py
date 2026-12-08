@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -162,6 +163,42 @@ def make_profile(panel, zones):
     )
 
 
+def panel_port_profile(old, args):
+    """Turn the panel-side port on or off, moving the panel's address with it."""
+    if not old:
+        raise ValueError("Configure a panel first")
+    new = dict(old, panel=dict(old["panel"]))
+    if args.panel_ip:
+        new["panel"]["host"] = str(ipaddress.IPv4Address(args.panel_ip))
+    if args.disable_panel_port:
+        port = old.get("panel_port")
+        if port:
+            new["panel_port"] = dict(port, enabled=False)
+        return new
+    link = ipaddress.IPv4Interface(args.enable_panel_port)
+    if not 8 <= link.network.prefixlen <= 30:
+        raise ValueError("Use a prefix from /8 to /30 for the panel link")
+    panel = ipaddress.IPv4Address(new["panel"]["host"])
+    hosts = set(link.network.hosts())
+    if panel not in hosts or link.ip not in hosts or panel == link.ip:
+        raise ValueError("Give the panel its own address on the link with --panel-ip")
+    new["panel_port"] = dict(
+        old.get("panel_port") or {},
+        enabled=True,
+        address=str(link.ip),
+        prefix=link.network.prefixlen,
+    )
+    new["panel_port"].setdefault("cloud_relay", False)
+    return new
+
+
+def cloud_relay_profile(old, enabled):
+    port = (old or {}).get("panel_port")
+    if not port or not port.get("enabled"):
+        raise ValueError("Enable the panel port first")
+    return dict(old, panel_port=dict(port, cloud_relay=enabled))
+
+
 def read_profile(args):
     if args.profile_stdin:
         src = json.load(sys.stdin)
@@ -194,6 +231,14 @@ def read_profile(args):
     return make_profile(panel, zones)
 
 
+def panel_port_status(enabled, relay):
+    if enabled is None:
+        return ""
+    if not enabled:
+        return "; panel port off"
+    return "; panel port on, cloud relay " + ("on" if relay else "off")
+
+
 def prepare_loader(console, args):
     """Finish the current session, or return status directly on supported firmware."""
     try:
@@ -209,7 +254,8 @@ def prepare_loader(console, args):
             return (f"Profile generation {state['generation']}; {state['zones']} detector assignments; "
                     f"panel {'active' if state['active'] else 'in standby'}; "
                     f"control {'enabled' if state['control'] else 'disabled'}; "
-                    f"Matter {'enabled' if state['matter'] else 'disabled'}; Apple endpoint {apple}")
+                    f"Matter {'enabled' if state['matter'] else 'disabled'}; Apple endpoint {apple}"
+                    + panel_port_status(state.get("panel_port"), state.get("cloud_relay")))
         if console.request({"op": "prepare_reset"}, timeout=28).get("ready") is not True:
             raise ValueError("Panel session could not be released")
 
@@ -305,7 +351,9 @@ def run(args):
                     apple = old.get("apple_home", {})
                     apple_state = ("control enabled" if apple.get("allow_control") else "read-only") if apple.get("enabled") else "disabled"
                     matter = "enabled" if old.get("matter") else "disabled"
-                    return f"Profile generation {seq}; {len(old['zones'])} detector assignments; panel {'active' if old['active'] else 'in standby'}; control {'enabled' if old['allow_control'] else 'disabled'}; Matter {matter}; Apple endpoint {apple_state}"
+                    port = old.get("panel_port") or {}
+                    return (f"Profile generation {seq}; {len(old['zones'])} detector assignments; panel {'active' if old['active'] else 'in standby'}; control {'enabled' if old['allow_control'] else 'disabled'}; Matter {matter}; Apple endpoint {apple_state}"
+                        + panel_port_status(bool(port.get("enabled")), port.get("cloud_relay")))
                 if args.zone_overrides is not None:
                     if not old:
                         raise ValueError("Configure a panel first")
@@ -337,6 +385,10 @@ def run(args):
                         }
                     if args.disable_matter:
                         new.pop("matter", None)
+                elif args.enable_panel_port or args.disable_panel_port:
+                    new = panel_port_profile(old, args)
+                elif args.enable_cloud_relay or args.disable_cloud_relay:
+                    new = cloud_relay_profile(old, args.enable_cloud_relay)
                 elif args.enable_control or args.disable_control:
                     if not old:
                         raise ValueError("Configure a panel first")
@@ -352,6 +404,8 @@ def run(args):
                             new["apple_home"] = old["apple_home"]
                         if old.get("matter"):
                             new["matter"] = old["matter"]
+                        if old.get("panel_port"):
+                            new["panel_port"] = old["panel_port"]
                         new.update(
                             instance=old["instance"],
                             homekit_code=old["homekit_code"],
@@ -393,6 +447,9 @@ def main():
         "disable-matter",
         "enable-control",
         "disable-control",
+        "disable-panel-port",
+        "enable-cloud-relay",
+        "disable-cloud-relay",
     ):
         action.add_argument("--" + name, action="store_true")
     action.add_argument("--ha-entries", type=Path, help="HA core.config_entries file")
@@ -411,6 +468,15 @@ def main():
         type=Path,
         help="Replace reviewed per-zone detector assignments without changing credentials",
     )
+    action.add_argument(
+        "--enable-panel-port",
+        metavar="BRIDGE_IP/PREFIX",
+        help="Use the second Ethernet port for the panel, e.g. 192.168.250.1/30",
+    )
+    p.add_argument(
+        "--panel-ip",
+        help="The panel's address, with --enable-panel-port or --disable-panel-port",
+    )
     p.add_argument("--apple-card", type=Path, help="Write a private Apple pairing card with --enable-apple-home or --status")
     p.add_argument(
         "--zones",
@@ -420,6 +486,8 @@ def main():
     args = p.parse_args()
     if args.apple_card and not (args.enable_apple_home or args.status):
         p.error("--apple-card requires --enable-apple-home or --status")
+    if args.panel_ip and not (args.enable_panel_port or args.disable_panel_port):
+        p.error("--panel-ip requires --enable-panel-port or --disable-panel-port")
     try:
         if args.zone_overrides is not None:
             args.assignments = zone_assignments(

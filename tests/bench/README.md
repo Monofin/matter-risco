@@ -19,3 +19,11 @@ Both programs must exit successfully. The first exercises HomeKit pairing, encry
 Set `RISCO_HA_PROOF=1` when running `homekit.py` in the HA Core image to exercise the two-bridge path. Give the container an internal network with a multicast-capable interface. The simulator, Rust executable and two HAP controllers use loopback. The test imports a synthetic pairing into a fresh HA config directory, waits for confirmed event subscriptions, invokes the native HA services, then pairs an independent client to HA’s outgoing bridge and exercises the alarm again. All keys and settings are temporary fixture data.
 
 Mount `ha/custom_components/risco_bridge_status` read-only at `/component` and set `RISCO_HA_COMPONENT=/component` for this run. The trial checks a door-open device trigger and a motion state trigger, all eight panel diagnostics, and both zone flags for seven fixture detectors. It also checks unavailable states and recovery after panel disconnection and after a HomeKit Device integration reload.
+
+## Two-port isolation
+
+```sh
+python cloud_relay.py /absolute/path/to/matter-risco
+```
+
+The simulated panel and a fake Risco Cloud run on loopback. The test checks that the cloud relay carries the panel connection both ways, drops a stranger without dialling the cloud, and that HomeKit closes a connection on a refused local address. It needs no network access.

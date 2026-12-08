@@ -1,5 +1,6 @@
 mod management;
 mod matter;
+mod panel_port;
 mod platform;
 #[cfg(feature = "panel-trace")]
 mod transport_trace;
@@ -92,6 +93,32 @@ fn run() -> Result<()> {
     }
     // IDF 5.4 enables SLAAC separately from creating the Ethernet link-local address.
     sys::esp!(unsafe { sys::esp_netif_create_ip6_linklocal(net.eth().netif().handle()) })?;
+    // The optional second port, wired straight to the panel. It lives as long as we do.
+    let panel_link = cfg.panel_port().map(|port| -> Result<_> {
+        let relay = port.relay(&cfg.panel)?;
+        let eth = panel_port::start(
+            port,
+            p.spi3,
+            p.pins.gpio40,
+            p.pins.gpio41,
+            p.pins.gpio42,
+            p.pins.gpio39,
+            p.pins.gpio38,
+            p.pins.gpio21,
+            mac,
+            sysloop.clone(),
+        )?;
+        println!("Panel port started");
+        Ok((eth, relay.map(|r| (r, SocketAddr::from((port.address, port.cloud_port))))))
+    });
+    let (_panel_eth, cloud_relay) = match panel_link {
+        Some(Ok((eth, relay))) => (Some(eth), relay),
+        Some(Err(err)) => {
+            println!("Panel port did not start: {err:#}");
+            (None, None)
+        }
+        None => (None, None),
+    };
     #[cfg(feature = "panel-trace")]
     if let Ok(addrs) = (cfg.panel.host.as_str(), cfg.panel.port).to_socket_addrs() {
         if let Some(SocketAddr::V4(peer)) = addrs.into_iter().find(SocketAddr::is_ipv4) {
@@ -123,6 +150,8 @@ fn run() -> Result<()> {
         bypass_switches: Default::default(),
         // Two endpoints, the panel, Matter and mDNS share CONFIG_LWIP_MAX_SOCKETS.
         max_connections: 8,
+        // HomeKit is for the LAN only, never the panel link.
+        refuse_local: cfg.panel_port().map(|port| vec![port.address.into()]).unwrap_or_default(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -137,13 +166,21 @@ fn run() -> Result<()> {
     };
     runtime.block_on(async {
         let supervisor = supervise(&cfg, hk, &state, &mut changed, &mut resets, &platform);
-        let usb = management::serve(&state, &cfg, topology.clone(), reset_tx);
-        let watermark = stack_watermark();
-        tokio::pin!(supervisor, watermark);
-        tokio::select! {result=&mut supervisor=>result, _=&mut watermark=>unreachable!(), _=usb=>{
+        let usb = async {
+            let _ = management::serve(&state, &cfg, topology.clone(), reset_tx).await;
             println!("USB zone management offline");
-            supervisor.await
-        }}
+        };
+        let cloud = async {
+            match cloud_relay {
+                Some((relay, at)) => relay.run(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = supervisor => result,
+            _ = async { tokio::join!(usb, cloud) } => unreachable!("the cloud branch never ends"),
+            _ = stack_watermark() => unreachable!("the stack watermark log never ends"),
+        }
     })
 }
 
