@@ -43,6 +43,7 @@ Build with `cargo build --release --locked` and run `matter-risco STATE_DIR`. Gi
 | `contact_zones` | no | Older shorthand: a list of zone numbers that are contacts. |
 | `apple_home` | no | Discovery mode: `{"allow_control": false}` adds a second endpoint for Apple Home on the next TCP port. |
 | `matter_interface` | no | Network interface for Matter on a host with more than one port, e.g. `"lan0"`. |
+| `cloud_relay` | no | Two-port hosts: `{"listen": "192.168.250.1:33000"}` carries the panel's Risco Cloud connection without routing. Optional `upstream_host` (default `riscocloud.com`) and `upstream_port` (default `33000`). See [Deployment on a two-port host](#deployment-on-a-two-port-host). |
 
 `homekit` fields:
 
@@ -57,6 +58,7 @@ Build with `cargo build --release --locked` and run `matter-risco STATE_DIR`. Gi
 | `bypass_switches` | `[]` | Zone numbers that get a bypass switch (static mode). |
 | `configuration_number` | `1` | Increase when you change the accessory layout by hand (static mode). |
 | `max_connections` | `16` | Concurrent HomeKit connections. |
+| `refuse_local` | `[]` | Local addresses HomeKit closes connections on without reading them. The appliance uses it for its panel-side port. On Linux, binding to the LAN address already does the job. |
 
 Detector kinds: `contact`, `door`, `window`, `motion`, `pir`, `vibration`, `smoke`, `heat`, `water_leak` and `carbon_monoxide`. Use `pir` only for a confirmed passive infrared detector, because only that becomes a Matter occupancy sensor. `heat` is accepted but not published, because a heat relay reports neither a temperature nor smoke.
 
@@ -125,34 +127,29 @@ echo 'RZ1 [1,{"op":"list","after":0}]' | socat - UNIX-CONNECT:/var/lib/matter-ri
 
 ## Deployment on a two-port host
 
-A small Linux box with two Ethernet ports can sit inside or beside the panel, so the panel's protocol and access code never touch the home network. One port (`panel0` below) is a short cable to the IP module. The other (`lan0`) goes to the home LAN.
+A small Linux box with two Ethernet ports can sit inside or beside the panel, so the panel's protocol and access code never touch the home network. One port (`panel0` below) is a short cable to the IP module. The other (`lan0`) goes to the home LAN. The appliance can do the same with a second Ethernet module: see [A second port on the appliance](#a-second-port-on-the-appliance).
 
-- Give `panel0` a static `/30`, for example host `192.168.250.1`, panel `192.168.250.2`. Program the panel with that static IP, gateway and DNS `192.168.250.1`.
+- Give `panel0` a static `/30`, for example host `192.168.250.1`, panel `192.168.250.2`. Program the panel with that static IP and mask `255.255.255.252`. Its gateway and DNS don't matter, because nothing is routed.
 - Set `homekit.bind` to the `lan0` address, `"matter_interface": "lan0"` and `"panel_address": "192.168.250.2:1000"`.
 - Power the box from the panel's battery-backed supply through a 12 V to 5 V converter, or from a Risco power-supply expander, so it keeps running through a mains cut. The main board's auxiliary output is shared with keypads and detectors.
 
-If the panel reports to the Risco Cloud, forward only that connection. A dnsmasq instance on `panel0` answers only for `riscocloud.com` and loads its addresses into the firewall, so Risco can change IPs without breaking anything:
+**Keeping the Risco Cloud.** If the panel reports to the Risco Cloud, don't route it. Let the bridge carry that one connection instead:
 
-```
-interface=panel0
-bind-interfaces
-no-resolv
-address=/#/
-server=/riscocloud.com/192.168.1.1      # your LAN resolver
-nftset=/riscocloud.com/4#inet#risco#cloud4
-```
+1. Add `"cloud_relay": {"listen": "192.168.250.1:33000"}` to `bridge.json`.
+2. In the panel's cloud settings (installer menu or Risco's configuration software), change the server from `riscocloud.com` to `192.168.250.1`, and leave the port at `33000`.
 
-With `net.ipv4.ip_forward=1`, the nftables rules allow HomeKit, Matter and mDNS on `lan0`, and nothing from the panel except its replies and the cloud connection:
+The bridge accepts that connection only from the panel's address, one at a time, opens its own connection to `riscocloud.com:33000` and copies bytes both ways. It never forwards packets, so `ip_forward` stays at 0, and nothing else on the panel side can reach your LAN or the internet. The cloud's address is looked up afresh for every connection. The log shows `Cloud relay connected` and, when it ends, the bytes each way.
+
+nftables rules for the host then allow HomeKit, Matter and mDNS on `lan0`, and only the relay and replies from the panel:
 
 ```
 table inet risco {
-  set cloud4 { type ipv4_addr; flags timeout; }
   set admin { type ipv4_addr; flags interval; elements = { 192.168.1.0/24 } }
   chain input {
     type filter hook input priority 0; policy drop;
     ct state established,related accept
     iif lo accept
-    iifname "panel0" ip saddr 192.168.250.2 udp dport 53 accept
+    iifname "panel0" ip saddr 192.168.250.2 tcp dport 33000 accept
     iifname "lan0" tcp dport { 51826, 51827 } accept
     iifname "lan0" udp dport { 5540, 5353 } accept
     iifname "lan0" ip6 nexthdr icmpv6 accept
@@ -160,24 +157,47 @@ table inet risco {
   }
   chain forward {
     type filter hook forward priority 0; policy drop;
-    ct state established,related accept
-    iifname "panel0" oifname "lan0" ip saddr 192.168.250.2 ip daddr @cloud4 tcp dport 33000 accept
   }
   chain output {
     type filter hook output priority 0; policy accept;
     oifname "panel0" ip daddr != 192.168.250.2 drop
-    oifname "panel0" tcp dport != 1000 drop
-  }
-  chain postrouting {
-    type nat hook postrouting priority 100;
-    oifname "lan0" ip saddr 192.168.250.2 masquerade
   }
 }
 ```
 
-Without the cloud, leave `ip_forward` at 0 and drop the forward rule, the masquerade rule and dnsmasq.
+Without the cloud, drop `cloud_relay` and the `tcp dport 33000` rule.
 
 To switch from the appliance, put the appliance in standby first (`tools/risco_setup.py --port … --standby`), then start the service. Never run both against one panel.
+
+## A second port on the appliance
+
+The Waveshare board's own Ethernet chip is wired internally, but its header has free pins for a second W5500 module, such as the common blue "W5500 Ethernet module" boards with a 2×5 header. The panel then plugs into that module and stays off your home network, as in the two-port deployment above. The second port only starts when you turn it on, so the same firmware runs unchanged on a board without the module.
+
+**Wiring.** Pin numbers are the Pico-style header positions printed on the Waveshare board.
+
+| W5500 module | ESP32-S3 | Header pin |
+| --- | --- | --- |
+| SCLK | GPIO40 | 11 |
+| MOSI (MOSI/SI) | GPIO41 | 10 |
+| MISO (MISO/SO) | GPIO42 | 9 |
+| CS (SCS) | GPIO39 | 12 |
+| INT | GPIO38 | 14 |
+| RST | GPIO21 | 35 |
+| 3.3V | 3V3 out | 36 |
+| GND | GND | 13 |
+
+Leave the module's 5V pin unconnected. Keep the wires short, ideally under 10 cm. The link runs at 10 MHz.
+
+**Turning it on.** Program the panel's IP module with a static address on a private link, for example `192.168.250.2` with mask `255.255.255.252`. Then tell the bridge its own address on that link and the panel's new one:
+
+```sh
+python3 tools/risco_setup.py --port "$PORT" --enable-panel-port 192.168.250.1/30 --panel-ip 192.168.250.2
+python3 tools/risco_setup.py --port "$PORT" --enable-cloud-relay     # only if the panel uses the Risco Cloud
+```
+
+With the cloud relay on, set the panel's cloud server to `192.168.250.1`, port `33000`, as described above. `--status` shows whether the panel port and the relay are on. `--disable-panel-port --panel-ip ADDRESS` moves the panel back to the LAN, and `--disable-cloud-relay` stops the relay.
+
+**What the bridge does on that port.** It has a fixed address, with no gateway, DNS, DHCP or IPv6, and the bridge never routes between the ports. HomeKit closes any connection that arrives on the panel-side address, and mDNS and Matter run only on the LAN port. If the module is missing or not responding, the log shows `Panel port did not start` and the bridge carries on with its LAN port.
 
 ## Home Assistant
 
@@ -200,7 +220,7 @@ Copy `ha/custom_components/risco_bridge_status` into your Home Assistant `custom
 
 ## Testing
 
-`cargo test --release --locked --workspace` runs the unit and protocol tests. The [bench tests](../tests/bench/README.md) run the real binary against a simulated panel, with independent HomeKit and Matter controllers. They cover smoke on and clear, contact polarity, PIR occupancy, leaks, alarm readback, refusals, disconnects and restarts. `tests/bench/discovery.py` covers discovery mode, the catalogue, socket management, session handover and logout on shutdown.
+`cargo test --release --locked --workspace` runs the unit and protocol tests. The [bench tests](../tests/bench/README.md) run the real binary against a simulated panel, with independent HomeKit and Matter controllers. They cover smoke on and clear, contact polarity, PIR occupancy, leaks, alarm readback, refusals, disconnects and restarts. `tests/bench/discovery.py` covers discovery mode, the catalogue, socket management, session handover and logout on shutdown. `tests/bench/cloud_relay.py` covers the cloud relay (both directions, strangers refused before the cloud is dialled) and HomeKit refusing a panel-side address.
 
 The Matter side uses development attestation credentials. A real panel, the Apple Home app and Home Assistant's Matter integration each need their own acceptance check on your installation.
 

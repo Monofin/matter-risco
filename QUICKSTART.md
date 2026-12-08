@@ -180,6 +180,10 @@ cat ~/risco-matter.json
 
 The card's `manual_code` (for example `3497-011-2332`) is what you type in. In Home Assistant go to **Settings → Devices & services → Add device → Add Matter device**, choose **No, it's new**, then enter the code by hand. Expect a warning that the device is uncertified. The bridge uses Matter development credentials.
 
+## 12. Optional: keep the panel off your home network
+
+With a small W5500 Ethernet module wired to the board's header, the panel can plug straight into the bridge instead of into your network. The bridge then talks to the panel on that private cable, and can carry the panel's Risco Cloud connection without routing anything else. The wiring and settings are in [A second port on the appliance](docs/REFERENCE.md#a-second-port-on-the-appliance).
+
 ## Updating later
 
 Build again (step 4), then write only the app. Your settings, pairings and zone choices live elsewhere in flash and aren't touched.

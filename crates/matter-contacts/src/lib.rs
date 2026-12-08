@@ -261,6 +261,9 @@ async fn serve_zones(
         storage_failed: None,
         network,
         basic_info: Some(&info),
+        // This bridge has never bumped ConfigurationVersion; adopting the
+        // composition record is a separate, qualified change.
+        composition: None,
     };
     let forward = async {
         loop {

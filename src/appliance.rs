@@ -8,13 +8,20 @@
 use crate::{
     catalogue::Catalogue,
     homekit::{HomeKit, HomeKitConfig, PartialSet},
+    relay::CloudRelay,
     zones::{SensorKind, ZoneConfig, Zones},
 };
 use anyhow::Result;
 use risco_local::{Observation, ReconnectDelay, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, io, net::ToSocketAddrs, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    io,
+    net::{Ipv4Addr, ToSocketAddrs},
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone, Deserialize)]
@@ -36,6 +43,53 @@ pub struct AppleHome {
     pub setup_code: String,
     pub allow_control: bool,
 }
+/// A second Ethernet port wired straight to the panel's IP module, so the panel needs no
+/// place on the home LAN. The bridge never routes between the ports: it talks to the
+/// panel itself and, if asked, carries the panel's Risco Cloud connection with a relay.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PanelPort {
+    pub enabled: bool,
+    /// The bridge's own address on the panel link. The panel's address is `panel.host`.
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    #[serde(default)]
+    pub cloud_relay: bool,
+    #[serde(default = "risco_cloud_host")]
+    pub cloud_host: String,
+    #[serde(default = "risco_cloud_port")]
+    pub cloud_port: u16,
+}
+fn risco_cloud_host() -> String {
+    "riscocloud.com".into()
+}
+fn risco_cloud_port() -> u16 {
+    33000
+}
+impl PanelPort {
+    /// Check the panel sits on the link, then describe the cloud relay if one is wanted.
+    pub fn relay(&self, panel: &Panel) -> Result<Option<CloudRelay>> {
+        anyhow::ensure!(
+            (8..=30).contains(&self.prefix),
+            "panel port prefix must be 8 to 30"
+        );
+        let peer: Ipv4Addr = panel.host.parse().map_err(|_| {
+            anyhow::anyhow!("with a panel port, the panel host must be an IPv4 address")
+        })?;
+        let mask = u32::MAX << (32 - self.prefix);
+        let (ours, theirs) = (u32::from(self.address), u32::from(peer));
+        let host = |a: u32| a & !mask != 0 && a & !mask != !mask;
+        anyhow::ensure!(
+            ours & mask == theirs & mask && ours != theirs && host(ours) && host(theirs),
+            "the panel and the bridge need different host addresses on the panel link"
+        );
+        Ok(self.cloud_relay.then(|| CloudRelay {
+            upstream_host: self.cloud_host.clone(),
+            upstream_port: self.cloud_port,
+            ..CloudRelay::risco_cloud(peer.into())
+        }))
+    }
+}
+
 /// One bridge instance. The appliance reads it from its USB-provisioned partition.
 #[derive(Clone, Deserialize)]
 pub struct Profile {
@@ -53,10 +107,15 @@ pub struct Profile {
     #[serde(default)]
     pub homekit_code: String,
     pub configuration_number: u16,
+    #[serde(default)]
+    pub panel_port: Option<PanelPort>,
 }
 impl Profile {
     pub fn apple(&self) -> Option<&AppleHome> {
         self.apple_home.as_ref().filter(|a| a.enabled)
+    }
+    pub fn panel_port(&self) -> Option<&PanelPort> {
+        self.panel_port.as_ref().filter(|p| p.enabled)
     }
 }
 
@@ -392,7 +451,9 @@ pub async fn manage(
                 let apple = profile.apple();
                 let _ = reply.send(json!({"generation":profile.generation,"zones":profile.zones.len(),
                     "active":profile.active,"control":profile.allow_control,"matter":profile.matter.is_some(),
-                    "apple_enabled":apple.is_some(),"apple_control":apple.is_some_and(|a| a.allow_control)}));
+                    "apple_enabled":apple.is_some(),"apple_control":apple.is_some_and(|a| a.allow_control),
+                    "panel_port":profile.panel_port().is_some(),
+                    "cloud_relay":profile.panel_port().is_some_and(|p| p.cloud_relay)}));
                 continue;
             }
             Operation::PrepareReset => unreachable!(),
@@ -480,6 +541,45 @@ mod tests {
         assert_eq!(native.bind.port(), 51827);
         assert_eq!(native.name, "Risco Apple 012345");
         assert!(!native.allow_partition_control);
+    }
+
+    #[test]
+    fn panel_port_checks_the_link_and_defaults_to_risco_cloud() {
+        let panel = |host: &str| Panel {
+            host: host.into(),
+            port: 1000,
+            pin: String::new(),
+            serial: String::new(),
+        };
+        let port: PanelPort = serde_json::from_value(json!({
+            "enabled":true,"address":"192.168.250.1","prefix":30,"cloud_relay":true
+        }))
+        .unwrap();
+        let relay = port.relay(&panel("192.168.250.2")).unwrap().unwrap();
+        assert_eq!(
+            relay.panel,
+            "192.168.250.2".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            (relay.upstream_host.as_str(), relay.upstream_port),
+            ("riscocloud.com", 33000)
+        );
+        for wrong in [
+            "192.168.250.1",
+            "192.168.250.3",
+            "192.168.1.20",
+            "panel.local",
+        ] {
+            assert!(
+                port.relay(&panel(wrong)).is_err(),
+                "{wrong} must be refused"
+            );
+        }
+        let quiet = PanelPort {
+            cloud_relay: false,
+            ..port
+        };
+        assert!(quiet.relay(&panel("192.168.250.2")).unwrap().is_none());
     }
 
     struct Memory(std::rc::Rc<RefCell<Vec<u16>>>);

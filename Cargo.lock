@@ -1261,6 +1261,7 @@ dependencies = [
  "embassy-futures",
  "embassy-time",
  "embassy-time-queue-utils",
+ "log",
  "rand",
  "rs-matter",
  "rs-matter-node-core",

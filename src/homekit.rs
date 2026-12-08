@@ -54,6 +54,9 @@ pub struct HomeKitConfig {
     /// platform socket limit so LAN clients cannot starve the panel or Matter sockets.
     #[serde(default = "default_connections")]
     pub max_connections: usize,
+    /// Local addresses HomeKit must not answer on, such as the bridge's panel-side port.
+    #[serde(default)]
+    pub refuse_local: Vec<std::net::IpAddr>,
 }
 fn one() -> u16 {
     1
@@ -371,6 +374,7 @@ pub async fn start_with_store(
         HapServerConfig {
             bind_addr: config.bind,
             max_connections: config.max_connections,
+            refuse_local: config.refuse_local.clone(),
             ..Default::default()
         },
         db.clone(),
