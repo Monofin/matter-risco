@@ -32,11 +32,5 @@ homekit-sensors = { path = "crates/homekit-sensors" }
 [patch.crates-io]
 srp = { path = "vendor/srp" }
 
-# matter-bridge requires its vendored node-core (Cargo applies [patch] only
-# from the root, so every consumer repeats this). Strict fabric storage stays
-# off here: this bridge keeps rs-matter's own storage behaviour.
-[patch."https://github.com/project-chip/rs-matter"]
-rs-matter-node-core = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc" }
-
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
 tokio = { version="1", features=["signal", "net", "io-util"] }

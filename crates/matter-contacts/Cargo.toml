@@ -10,15 +10,18 @@ anyhow = "1"
 tokio = {version="1",features=["sync"]}
 # The shared Matter bridge layer. Groups/Scenes stay off: they change the root
 # data model this bridge has always presented.
-matter-bridge = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc", default-features = false }
+matter-bridge = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "e92f3be7eda8905d52bd8be5238273302a852728", default-features = false }
 
 [dev-dependencies]
 tokio = {version="1",features=["rt","macros","time"]}
 rand = "0.10"
 
+# rs-matter comes from the Monofin/rs-matter fork (see its FORK.md), which
+# reports to up to eight subscribers at once: two IM buffers per responder
+# (four) plus room for those reports.
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
-matter-bridge-host = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc", default-features = false }
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5","max-sessions-32","persistent-subscriptions"] }
+matter-bridge-host = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "e92f3be7eda8905d52bd8be5238273302a852728", default-features = false }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", features = ["max-fabrics-5","max-sessions-32","persistent-subscriptions","stack-max-im-buffers-16"] }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features=false, features = ["std","rustcrypto","log","max-fabrics-5","max-sessions-32","persistent-subscriptions"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", default-features=false, features = ["std","rustcrypto","log","max-fabrics-5","max-sessions-32","persistent-subscriptions","stack-max-im-buffers-16"] }

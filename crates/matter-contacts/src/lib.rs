@@ -264,6 +264,8 @@ async fn serve_zones(
         // This bridge has never bumped ConfigurationVersion; adopting the
         // composition record is a separate, qualified change.
         composition: None,
+        // Zones are fixed by the panel's configuration.
+        updates: None,
     };
     let forward = async {
         loop {
