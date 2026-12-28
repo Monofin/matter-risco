@@ -388,36 +388,79 @@ impl Session {
         Ok(())
     }
 
+    /// Carry out one controller request. The reply is sent, and taken, as soon as the panel's
+    /// own status shows the requested arming mode: a status push during the command, or the
+    /// readback after its ACK. Whatever is left unanswered is answered by the caller.
     async fn apply_target(
         &mut self,
-        cmd: &TargetRequest,
+        target: Target,
+        reply: &mut Option<tokio::sync::oneshot::Sender<bool>>,
         partition: u16,
         selected: &BTreeSet<u16>,
         emit: &mut impl FnMut(Observation) -> io::Result<()>,
     ) -> io::Result<bool> {
-        match cmd.target {
+        match target {
             Target::Partition(mode) => {
                 let verb = match mode {
                     Mode::Stay => "STAY",
                     Mode::Away => "ARM",
                     Mode::Disarmed => "DISARM",
                 };
-                #[cfg(feature = "session-trace")]
-                eprintln!("Panel partition command {verb} received from controller");
-                if self
-                    .request(&format!("{verb}={partition}"), selected, emit)
-                    .await?
-                    != "ACK"
-                {
+                let started = Instant::now();
+                let shown: std::cell::Cell<Option<Duration>> = std::cell::Cell::new(None);
+                // A status that already shows the requested mode is the write taking effect,
+                // so the controller hears of it then rather than when the ACK arrives.
+                let mut watch = |observation: Observation| {
+                    // Record the state first, so a read after the answer already shows it.
+                    emit(observation)?;
+                    if matches!(observation, Observation::Partition(p) if p.mode == Some(mode))
+                        && shown.get().is_none()
+                    {
+                        shown.set(Some(started.elapsed()));
+                        if let Some(reply) = reply.take() {
+                            let _ = reply.send(true);
+                        }
+                    }
+                    Ok(())
+                };
+                let answer = self
+                    .request(&format!("{verb}={partition}"), selected, &mut watch)
+                    .await;
+                let acked = started.elapsed();
+                let shown_before_ack = shown.get();
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        eprintln!(
+                            "Panel {verb} failed after {} ms ({e}); mode shown at {:?} ms",
+                            acked.as_millis(),
+                            shown_before_ack.map(|d| d.as_millis())
+                        );
+                        return Err(e);
+                    }
+                };
+                if answer != "ACK" {
+                    eprintln!(
+                        "Panel {verb} answered {} after {} ms; mode shown at {:?} ms",
+                        if answer.len() <= 16 && answer.bytes().all(|b| b.is_ascii_alphanumeric()) { answer.as_str() } else { "other" },
+                        acked.as_millis(),
+                        shown_before_ack.map(|d| d.as_millis())
+                    );
                     return Ok(false);
                 }
                 let flags = self
-                    .query(&format!("PSTT{partition}?"), selected, emit)
+                    .query(&format!("PSTT{partition}?"), selected, &mut watch)
                     .await?;
                 let actual = Partition::from_flags(&flags)?;
-                emit(Observation::Partition(actual))?;
-                #[cfg(feature = "session-trace")]
-                eprintln!("Panel partition command {verb} acknowledged; readback={:?}", actual.mode);
+                watch(Observation::Partition(actual))?;
+                eprintln!(
+                    "Panel {verb}: mode shown at {:?} ms{}, ACK at {} ms, readback {:?} at {} ms",
+                    shown.get().map(|d| d.as_millis()),
+                    if shown_before_ack.is_some() { " (status push)" } else { "" },
+                    acked.as_millis(),
+                    actual.mode,
+                    started.elapsed().as_millis()
+                );
                 Ok(actual.mode == Some(mode))
             }
             Target::Bypass { zone, enabled } => {
@@ -436,7 +479,7 @@ impl Session {
                 if current.bypassed == enabled {
                     return Ok(true);
                 }
-                if cmd.reply.is_closed() || self.programming || self.rescan {
+                if reply.as_ref().is_none_or(|r| r.is_closed()) || self.programming || self.rescan {
                     return Ok(false);
                 }
                 // The panel only offers a toggle. Never replay it after an uncertain result.
@@ -525,12 +568,14 @@ impl Session {
                     let Some(cmd)=cmd else{return Err(io::Error::new(ErrorKind::BrokenPipe,"command owner stopped"))};
                     if cmd.reply.is_closed(){continue}
                     let p=partition.expect("partition selected");
-                    let confirmed = match session.apply_target(&cmd,p,selected,&mut emit).await {
+                    let TargetRequest{target,reply}=cmd;
+                    let mut reply=Some(reply);
+                    let confirmed = match session.apply_target(target,&mut reply,p,selected,&mut emit).await {
                         Ok(confirmed) => confirmed,
                         Err(e) if wire::is_rejection(&e) => false,
                         Err(e) => return Err(e),
                     };
-                    let _=cmd.reply.send(confirmed);
+                    if let Some(reply)=reply{let _=reply.send(confirmed);}
                 }
                 frame=session.codec.read(&mut session.read)=>{
                     let frame = frame?.ok_or_else(invalid)?;
@@ -581,5 +626,95 @@ mod partition_tests {
             assert_eq!(Partition::from_flags(flags).unwrap().mode, None);
         }
         assert!(Partition::from_flags("E4a").unwrap().triggered);
+    }
+
+    async fn session_with(panel: tokio::net::TcpListener) -> (Session, TcpStream) {
+        let address = panel.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), panel.accept());
+        let (r, w) = client.unwrap().into_split();
+        let session = Session {
+            read: BufReader::new(r),
+            write: w,
+            codec: Codec::default(),
+            id: 0,
+            partition: Some(1),
+            programming: false,
+            rescan: false,
+            snapshot_complete: true,
+            saw_status_push: false,
+        };
+        (session, accepted.unwrap().0)
+    }
+
+    async fn expect(panel: &mut BufReader<TcpStream>, codec: &mut Codec, id: u8, value: &str) {
+        let frame = codec.read(panel).await.unwrap().unwrap();
+        assert_eq!((frame.id, codec.accept(frame).unwrap().as_str()), (id, value));
+    }
+
+    #[tokio::test]
+    async fn the_controller_hears_once_the_panel_shows_the_mode_before_its_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut session, panel) = session_with(listener).await;
+        let (reply, mut answered) = tokio::sync::oneshot::channel();
+        let mut reply = Some(reply);
+        let selected = BTreeSet::new();
+        let panel_side = async move {
+            let mut codec = Codec::default();
+            let mut panel = BufReader::new(panel);
+            expect(&mut panel, &mut codec, 1, "STAY=1").await;
+            // The panel reports the new mode, then takes its time over the ACK.
+            codec.send(panel.get_mut(), 50, "PSTT1=EH").await.unwrap();
+            expect(&mut panel, &mut codec, 50, "ACK").await;
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut answered).await;
+            assert_eq!(early.ok().and_then(Result::ok), Some(true), "answered before the ACK");
+            codec.send(panel.get_mut(), 1, "ACK").await.unwrap();
+            expect(&mut panel, &mut codec, 2, "PSTT1?").await;
+            codec.send(panel.get_mut(), 2, "PSTT1=EH").await.unwrap();
+        };
+        let mut seen = Vec::new();
+        let mut record = |o| {
+            seen.push(o);
+            Ok(())
+        };
+        let bridge_side = session.apply_target(
+            Target::Partition(Mode::Stay),
+            &mut reply,
+            1,
+            &selected,
+            &mut record,
+        );
+        let (confirmed, ()) = tokio::join!(bridge_side, panel_side);
+        assert!(confirmed.unwrap());
+        assert!(reply.is_none(), "the early answer is the only one");
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_status_push_the_readback_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut session, panel) = session_with(listener).await;
+        let (reply, _answered) = tokio::sync::oneshot::channel();
+        let mut reply = Some(reply);
+        let selected = BTreeSet::new();
+        let panel_side = async move {
+            let mut codec = Codec::default();
+            let mut panel = BufReader::new(panel);
+            expect(&mut panel, &mut codec, 1, "ARM=1").await;
+            codec.send(panel.get_mut(), 1, "ACK").await.unwrap();
+            expect(&mut panel, &mut codec, 2, "PSTT1?").await;
+            // Exit delay still reads as disarmed: not confirmed, nothing sent early.
+            codec.send(panel.get_mut(), 2, "PSTT1=ER").await.unwrap();
+        };
+        let mut ignore = |_| Ok(());
+        let bridge_side = session.apply_target(
+            Target::Partition(Mode::Away),
+            &mut reply,
+            1,
+            &selected,
+            &mut ignore,
+        );
+        let (confirmed, ()) = tokio::join!(bridge_side, panel_side);
+        assert!(!confirmed.unwrap());
+        assert!(reply.is_some(), "left for the caller to answer with the failure");
     }
 }
