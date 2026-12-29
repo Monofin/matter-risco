@@ -331,6 +331,12 @@ async fn main() -> Result<()> {
         .await
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let undiscoverable = async {
+        match &hk {
+            Some(h) => h.server.advertiser_stopped().await,
+            None => std::future::pending().await,
+        }
+    };
     let result = {
         tokio::pin!(radio);
         let finishing = tokio::select! {
@@ -338,6 +344,7 @@ async fn main() -> Result<()> {
             r = serve => r.map(|_| None),
             r = tokio::signal::ctrl_c() => r.map(|_| None).map_err(Into::into),
             _ = term.recv() => Ok(None),
+            () = undiscoverable => Err(anyhow::anyhow!("HomeKit advertising stopped")),
         };
         match finishing {
             Ok(Some(result)) => result,
@@ -349,7 +356,11 @@ async fn main() -> Result<()> {
         }
     };
     if let Some(h) = hk {
-        h.server.shutdown().await?;
+        let closed = h.server.shutdown().await;
+        // The reason for stopping matters more than a failure to retract.
+        result?;
+        closed?;
+        return Ok(());
     }
     result
 }
