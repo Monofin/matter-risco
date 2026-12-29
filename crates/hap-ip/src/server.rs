@@ -81,11 +81,17 @@ pub struct HapServerHandle {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<(), HapError>>>,
     shutdown_timeout: Duration,
+    advertiser: Arc<dyn MdnsAdvertiser>,
 }
 
 impl HapServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Resolve once the server can no longer be discovered; see [`MdnsAdvertiser::stopped`].
+    pub async fn advertiser_stopped(&self) {
+        self.advertiser.stopped().await
     }
 
     pub async fn shutdown(mut self) -> Result<(), HapError> {
@@ -148,7 +154,7 @@ pub async fn start_server(
     record.paired = pairings.is_paired()?;
     advertiser.advertise(&record).await?;
     let discovery = Arc::new(DiscoveryState {
-        advertiser,
+        advertiser: advertiser.clone(),
         record: Mutex::new(record),
     });
 
@@ -171,6 +177,7 @@ pub async fn start_server(
         shutdown_timeout: config
             .shutdown_timeout
             .saturating_add(Duration::from_secs(1)),
+        advertiser,
     })
 }
 

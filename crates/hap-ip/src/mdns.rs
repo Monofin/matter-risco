@@ -96,6 +96,14 @@ impl HapServiceRecord {
 pub trait MdnsAdvertiser: Send + Sync {
     async fn advertise(&self, record: &HapServiceRecord) -> Result<(), HapError>;
     async fn retract(&self, instance_name: &str) -> Result<(), HapError>;
+
+    /// Resolve once this advertiser can no longer announce anything, e.g. because its
+    /// background thread died. The HAP server keeps serving connected controllers, but
+    /// none can find it again, so a host should exit and let its supervisor restart it.
+    /// Advertisers that cannot stop on their own stay pending.
+    async fn stopped(&self) {
+        std::future::pending().await
+    }
 }
 
 /// Deterministic no-network advertiser for tests and disabled deployments.
@@ -119,6 +127,10 @@ impl MdnsAdvertiser for NullAdvertiser {
         Ok(())
     }
 }
+
+/// How often [`MdnsSdAdvertiser`] checks that its daemon thread is alive.
+#[cfg(all(feature = "hap-server", not(target_os = "espidf")))]
+const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Network-backed Bonjour advertiser.
 #[cfg(all(feature = "hap-server", not(target_os = "espidf")))]
@@ -144,12 +156,19 @@ impl std::fmt::Debug for MdnsSdAdvertiser {
 impl MdnsSdAdvertiser {
     /// Bind the mDNS daemon for a LAN-routable host/address.
     pub fn new(hostname: impl Into<String>, address: std::net::IpAddr) -> Result<Self, HapError> {
-        let mut hostname = hostname.into();
+        let daemon = mdns_sd::ServiceDaemon::new()
+            .map_err(|error| HapError::MdnsError(error.to_string()))?;
+        Self::with_daemon(daemon, hostname.into(), address)
+    }
+
+    fn with_daemon(
+        daemon: mdns_sd::ServiceDaemon,
+        mut hostname: String,
+        address: std::net::IpAddr,
+    ) -> Result<Self, HapError> {
         if !hostname.ends_with(".local.") {
             hostname = format!("{}.local.", hostname.trim_end_matches('.'));
         }
-        let daemon = mdns_sd::ServiceDaemon::new()
-            .map_err(|error| HapError::MdnsError(error.to_string()))?;
         // On a multi-homed host, answer only on the interface that carries the bind address.
         daemon
             .disable_interface(mdns_sd::IfKind::All)
@@ -208,6 +227,25 @@ impl MdnsAdvertiser for MdnsSdAdvertiser {
         }
         Ok(())
     }
+
+    async fn stopped(&self) {
+        loop {
+            // Ask rather than wait on a daemon channel: a request that is still queued when
+            // the thread dies is never answered, nor is its reply channel closed.
+            match self.daemon.status() {
+                Ok(reply) => {
+                    let reply = tokio::time::timeout(STATUS_INTERVAL, reply.recv_async()).await;
+                    if matches!(reply, Ok(Ok(mdns_sd::DaemonStatus::Shutdown) | Err(_))) {
+                        return;
+                    }
+                }
+                // The command queue is full; the daemon may still be draining it.
+                Err(mdns_sd::Error::Again) => (),
+                Err(_) => return,
+            }
+            tokio::time::sleep(STATUS_INTERVAL).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -221,10 +259,9 @@ mod tests {
         assert_eq!(txt.get("pv").map(String::as_str), Some("1.1"));
         assert_eq!(txt.get("sf").map(String::as_str), Some("1"));
         assert_eq!(txt.get("ci").map(String::as_str), Some("2"));
-        assert!(
-            !txt.keys()
-                .any(|key| key.contains("pin") || key.contains("code"))
-        );
+        assert!(!txt
+            .keys()
+            .any(|key| key.contains("pin") || key.contains("code")));
     }
 
     #[tokio::test]
@@ -238,5 +275,92 @@ mod tests {
     async fn malformed_record_is_rejected() {
         let record = HapServiceRecord::bridge("RuView Sense", 0, "not-an-id");
         assert!(NullAdvertiser.advertise(&record).await.is_err());
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    mod network {
+        use super::*;
+        use std::net::{IpAddr, UdpSocket};
+        use std::time::Duration;
+
+        /// The address other hosts reach us on. Connecting a UDP socket sends nothing.
+        fn lan_address() -> IpAddr {
+            let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+            socket
+                .connect("192.0.2.1:9")
+                .expect("this test needs a network interface");
+            socket.local_addr().unwrap().ip()
+        }
+
+        /// An advertiser away from port 5353, so tests neither hear nor disturb the LAN.
+        fn advertiser() -> (MdnsSdAdvertiser, IpAddr, u16) {
+            let address = lan_address();
+            let port = UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let daemon = mdns_sd::ServiceDaemon::new_with_port(port).unwrap();
+            let advertiser =
+                MdnsSdAdvertiser::with_daemon(daemon, "hap-ip-test".into(), address).unwrap();
+            (advertiser, address, port)
+        }
+
+        /// A response whose only record is an NSEC that ends before its type bitmap.
+        fn cut_short_nsec() -> Vec<u8> {
+            let name = b"\x04HAA1\x05local\x00";
+            let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            packet.extend_from_slice(name);
+            packet.extend_from_slice(&[0, 47, 0, 1, 0, 0, 0, 120]);
+            packet.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            packet.extend_from_slice(name);
+            packet
+        }
+
+        #[tokio::test]
+        async fn a_cut_short_packet_does_not_stop_the_advertisement() {
+            let (advertiser, address, port) = advertiser();
+            let record = HapServiceRecord::bridge("Cut Short", 51826, "AA:BB:CC:DD:EE:FF");
+            advertiser.advertise(&record).await.unwrap();
+
+            // Only the advertiser's socket exists yet, so it is the one that receives this.
+            let sender = UdpSocket::bind((address, 0)).unwrap();
+            for _ in 0..3 {
+                sender.send_to(&cut_short_nsec(), (address, port)).unwrap();
+            }
+            tokio::time::timeout(STATUS_INTERVAL * 3, advertiser.stopped())
+                .await
+                .expect_err("the packet stopped the advertiser");
+
+            let browser = mdns_sd::ServiceDaemon::new_with_port(port).unwrap();
+            let found = browser.browse("_hap._tcp.local.").unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !matches!(
+                    found.recv_async().await.unwrap(),
+                    mdns_sd::ServiceEvent::ServiceResolved(info)
+                        if info.get_fullname() == "Cut Short._hap._tcp.local."
+                ) {}
+            })
+            .await
+            .expect("the service is still announced");
+        }
+
+        #[tokio::test]
+        async fn stopped_resolves_when_the_daemon_ends() {
+            let (advertiser, ..) = advertiser();
+            let stopped = advertiser.stopped();
+            tokio::pin!(stopped);
+            tokio::time::timeout(Duration::from_millis(500), &mut stopped)
+                .await
+                .expect_err("a running daemon has not stopped");
+            advertiser.daemon.shutdown().unwrap();
+            tokio::time::timeout(STATUS_INTERVAL * 3, stopped)
+                .await
+                .expect("the daemon ended");
+            // Asking after the fact answers too.
+            tokio::time::timeout(Duration::from_secs(5), advertiser.stopped())
+                .await
+                .expect("the daemon is still ended");
+        }
     }
 }

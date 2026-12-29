@@ -199,6 +199,9 @@ pub async fn run(
         tokio::select! {
             r = tokio::signal::ctrl_c() => r.map_err(anyhow::Error::from),
             _ = term.recv() => Ok(()),
+            () = platform.advertiser.stopped() => {
+                Err(anyhow::anyhow!("HomeKit advertising stopped"))
+            }
         }
     };
     let background = async {
